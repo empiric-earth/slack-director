@@ -901,14 +901,19 @@ test("a cancel at the unattended row's confirm calls nothing and keeps the overv
   await renderedTui().setup(fake.context)
   await fake.layers[0].commands[0].run()
   renderDialog(fake.dialogs)
-  const before = fake.cleared.length
+  const dialogsBefore = fake.dialogs.length
+  const liveBefore = liveModalLayers(fake).length
+  assert.equal(liveBefore, 1, "the overview's own keys are live before the key")
 
   modalLayer(fake.layers).commands.find((entry) => entry.bind === "d").run()
   await tick()
   assert.equal(fake.confirms.length, 1, "the cancel answers the confirm")
   assert.deepEqual(fake.closeIssueInputs, [], "no close is requested on a cancel")
   assert.deepEqual(fake.doneInputs, [], "and no item close either")
-  assert.ok(fake.cleared.length <= before + 1, "the overview is restored, not left closed")
+  assert.equal(fake.dialogs.length, dialogsBefore + 1, "the overview is shown again after the cancel")
+  const restored = renderDialog(fake.dialogs)
+  assert.equal(liveModalLayers(fake).length, liveBefore, "and its own keys are live again")
+  assert.ok(rowLines(restored).length > 0, "the restored overview still draws the row")
 })
 
 test("a refused closeIssue shows its reason and keeps the overview up on the row", async () => {
@@ -927,6 +932,34 @@ test("a refused closeIssue shows its reason and keeps the overview up on the row
   await tick()
   assert.ok(fake.toasts.at(-1).message.includes(reason), "the dialog shows the reason the call refused with")
   assert.ok(fake.cleared.length <= 1, "the overview stays up, so the row is still there to act on")
+})
+
+test("a refusal event that arrives before the closeIssue answer is not overwritten by the closing toast", async () => {
+  const { context, layers, dialogs, toasts, eventHandlers } = fakeTuiContext({
+    status: STATUS_WITH_POLLER,
+    items: [],
+    confirmAnswer: true,
+  })
+  const base = context.client.rpc
+  context.client.rpc = (definition) => ({
+    ...base(definition),
+    async closeIssue() {
+      // The watcher can refuse the close before its call answers, for example
+      // when sending the close prompt fails: the event shows the reason, and the
+      // unattended path must not write "closing" over it.
+      const refused = eventHandlers.find(([name]) => name === "closeRefused")
+      refused[1]({ sessionID: "ses_new", reason: "the session could not be read — try again" })
+      return {}
+    },
+  })
+  await renderedTui().setup(context)
+  await layers[0].commands[0].run()
+  renderDialog(dialogs)
+  modalLayer(layers).commands.find((command) => command.bind === "d").run()
+  await tick()
+  assert.equal(toasts.at(-1).variant, "error", "the refusal stays the last toast")
+  assert.match(toasts.at(-1).message, /try again/, "and it still says what to do next")
+  assert.equal(toasts.some((toast) => /closing/.test(toast.message)), false, "no closing toast follows a refusal")
 })
 
 test("d on an unattended row whose server part has no closeIssue says to reload OpenCode", async () => {

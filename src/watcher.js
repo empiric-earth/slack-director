@@ -69,7 +69,7 @@ import { DEFAULT_POLL_SECONDS } from "./config.js"
 import { itemFirstPrompt, closePrompt, refreshPrompt } from "./first-prompt.js"
 import { closeReply, contextMessages, parseReply, replyText } from "./reply.js"
 import { flagIdentity, REQUEST_TIMEOUT_MS, searchFlagged, SLACK_MCP_URL } from "./slack-mcp.js"
-import { issueDir, KEYS, LEASE_MS } from "./state.js"
+import { issueDir, KEYS, LEASE_MS, mapDir } from "./state.js"
 import { inWorkHours } from "./work-hours.js"
 
 export { LEASE_MS }
@@ -152,11 +152,28 @@ const NO_REISSUE = {
 const emptyToday = () => ({ flagged: 0, nextStepsPosted: 0, skipped: 0 })
 
 /**
- * One writer at a time. Plugin storage offers get and set and no
- * compare-and-set, so two polls that both read the item map or the seen-set and
- * then write it back lose the first writer's change. Every host context gets
- * its own storage object over the same plugin namespace, so the queue is one
- * per process and not one per storage object.
+ * The lock key of the item map. The map is one stored value every server
+ * process reads and writes whole, so its writers take one lock under the holder
+ * fence, in a claim subdirectory of its own, keyed by this name rather than by
+ * an intake issue: the issue locks protect one issue, and an action on one issue
+ * must not write its whole-map snapshot over another process's record for a
+ * different issue.
+ */
+const ITEM_MAP_KEY = "item-map"
+
+/** How long a map writer waits before it asks for the free map lock again. */
+const MAP_LOCK_RETRY_MS = 5
+
+/**
+ * One writer at a time for the writes that are not the item map. Plugin storage
+ * offers get and set and no compare-and-set, so two calls that both read a
+ * stored value and write it back lose the first writer's change. This queue
+ * serializes them within one process. Every item-map write goes through the
+ * map's own lock below instead, which serializes map writers in this process and
+ * across processes alike, because the map is one value every server process
+ * rewrites whole. Every host context gets its own storage object over the same
+ * plugin namespace, so the queue is one per process and not one per storage
+ * object.
  */
 let writeQueue = Promise.resolve()
 
@@ -242,6 +259,11 @@ export function createWatcher({
   // holder fence, in the claim subdirectory every server process shares. A
   // watcher built without one locks the plugin's own issue directory.
   issueLock = createFence({ dir: issueDir() }),
+  // The item map's own lock: every read-modify-write of the map takes it, so a
+  // process writing a different issue's record never writes its whole-map
+  // snapshot over this process's record. A watcher built without one locks the
+  // plugin's own map directory.
+  itemMapLock = createFence({ dir: mapDir() }),
   owner = randomUUID(),
 }) {
   // The item sessions this instance started and whose first turn it is still
@@ -271,6 +293,27 @@ export function createWatcher({
       onChange()
     } catch (error) {
       log(`the change notice failed: ${messageOf(error)}`)
+    }
+  }
+
+  /**
+   * Run one read-modify-write of the item map while no other writer, in this
+   * process or another, holds the map lock. The lock passes on only when its
+   * holder releases it or its process is gone, so two processes acting on
+   * different issues serialize: neither writes its whole-map snapshot over the
+   * other's record. A caller that finds the lock held waits and asks again; a
+   * map transaction is short, so the wait ends when the holder releases.
+   */
+  async function withItemMapLock(work) {
+    let generation = itemMapLock.acquire(ITEM_MAP_KEY)
+    while (generation === null) {
+      await new Promise((resolve) => setTimeout(resolve, MAP_LOCK_RETRY_MS))
+      generation = itemMapLock.acquire(ITEM_MAP_KEY)
+    }
+    try {
+      return await work()
+    } finally {
+      itemMapLock.release(ITEM_MAP_KEY, generation)
     }
   }
 
@@ -346,7 +389,7 @@ export function createWatcher({
    * every recorded one.
    */
   function recordItem(record) {
-    return serializedWrite(() => writeRecord(record))
+    return withItemMapLock(() => writeRecord(record))
   }
 
   async function writeRecord(record) {
@@ -368,7 +411,7 @@ export function createWatcher({
    * does when a session's record is dropped.
    */
   function recordAdopted(record) {
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const seen = new Set((await storage.get(KEYS.seen)) ?? [])
       if (!seen.has(record.permalink)) {
         seen.add(record.permalink)
@@ -384,14 +427,14 @@ export function createWatcher({
   /**
    * Replace one item record, one writer at a time, and only while the map still
    * holds a record for the permalink that still names the session the caller
-   * read. The record is re-read inside the queue, so a removal or a replacement
+   * read. The record is re-read inside the lock, so a removal or a replacement
    * that happened after the caller's read is never undone: the caller's field
    * changes are applied to the record read here. A record that is gone, or that
    * names another session, writes nothing and sends no change notice. Answers
    * whether the write happened.
    */
   function updateItem(permalink, sessionID, changes) {
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const items = await readItems()
       const current = items[permalink]
       if (!current || current.sessionID !== sessionID) return false
@@ -410,7 +453,7 @@ export function createWatcher({
    */
   function dropSessionRecord(sessionID) {
     if (typeof sessionID !== "string" || sessionID === "") return Promise.resolve(false)
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const items = await readItems()
       let removed = false
       for (const [permalink, record] of Object.entries(items)) {
@@ -441,7 +484,7 @@ export function createWatcher({
         .filter((entry) => entry && typeof entry.number === "number")
         .map((entry) => [entry.number, entry]),
     )
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const items = await readItems()
       let dirty = false
       for (const [permalink, record] of Object.entries(items)) {
@@ -504,7 +547,7 @@ export function createWatcher({
    */
   function forgetUnlisted({ listed, open }) {
     if (!open.complete) return Promise.resolve([])
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const seen = new Set((await storage.get(KEYS.seen)) ?? [])
       const items = await readItems()
       // One identity set per list, built once for the whole scan.

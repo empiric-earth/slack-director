@@ -60,3 +60,15 @@ export const ISSUE_DIR = "issue"
 export function issueDir(env = process.env) {
   return join(claimsDir(env), ISSUE_DIR)
 }
+
+/** The subdirectory the item map's own lock lives in. */
+export const MAP_DIR = "map"
+
+/**
+ * The item-map directory, beside the claims it belongs to. The item map is one
+ * stored value every server process reads and writes whole, so its writers take
+ * one lock here, under the same holder fence the issue locks use.
+ */
+export function mapDir(env = process.env) {
+  return join(claimsDir(env), MAP_DIR)
+}

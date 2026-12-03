@@ -6,14 +6,14 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import * as nodeFs from "node:fs"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createClaims, createFence, issueHash, permalinkHash, STALE_MS } from "../src/claims.js"
 import { DEFAULT_SESSION_AGENT, fieldProblem } from "../src/config.js"
 import { itemFirstPrompt, closePrompt } from "../src/first-prompt.js"
 import { SEARCH_TOOL, SLACK_MCP_URL } from "../src/slack-mcp.js"
-import { claimsDir, issueDir, KEYS, NAMESPACE, reissueDir } from "../src/state.js"
+import { claimsDir, issueDir, KEYS, mapDir, MAP_DIR, NAMESPACE, reissueDir } from "../src/state.js"
 import {
   ADOPT_REFUSAL,
   CLOSE_REFUSAL,
@@ -113,6 +113,17 @@ async function waitFor(condition, label) {
 /** Let every pending microtask and macrotask of the other work run. */
 async function yieldTimes(times) {
   for (let i = 0; i < times; i += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+/** Every regular file under one directory, at any depth. */
+function filesUnder(root) {
+  const files = []
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const path = join(root, entry.name)
+    if (entry.isDirectory()) files.push(...filesUnder(path))
+    else files.push(path)
+  }
+  return files
 }
 
 /**
@@ -221,6 +232,7 @@ function harness({
   const dir = claimsDir({ XDG_STATE_HOME: stateHome })
   const reissueDirPath = reissueDir({ XDG_STATE_HOME: stateHome })
   const issueDirPath = issueDir({ XDG_STATE_HOME: stateHome })
+  const mapDirPath = mapDir({ XDG_STATE_HOME: stateHome })
   const storage = memoryStorage()
   const clock = { ms: NOW }
   const now = () => clock.ms
@@ -352,13 +364,15 @@ function harness({
 
   // One issue lock per watcher, over the one directory every server process
   // shares, and one holder identity per watcher, so a test plays two processes
-  // inside one. A watcher's holder is alive unless a test says otherwise.
+  // inside one. A watcher's holder is alive unless a test says otherwise. The
+  // item map's own lock lives in a second directory beside the issue locks and
+  // takes the same shape.
   let nextPid = 1000
-  const newFence = ({ identity, gone, pid } = {}) => {
+  const newFence = ({ identity, gone, pid, dir: fenceDir = issueDirPath } = {}) => {
     nextPid += 1
     const mine = pid ?? nextPid
     return createFence({
-      dir: issueDirPath,
+      dir: fenceDir,
       now,
       fs: pinnedFs(now),
       identity: identity ?? (() => ({ namespace: "ns:test", pid: mine, start: "1" })),
@@ -366,12 +380,13 @@ function harness({
     })
   }
 
-  const newWatcher = (own = storage, lock = newFence()) =>
+  const newWatcher = (own = storage, lock = newFence(), mapLock = newFence({ dir: mapDirPath })) =>
     createWatcher({
       storage: own,
       claims,
       reissue,
       issueLock: lock,
+      itemMapLock: mapLock,
       now,
       fetch,
       readConfig: () => ({ config }),
@@ -399,6 +414,7 @@ function harness({
     dir,
     reissueDir: reissueDirPath,
     issueDir: issueDirPath,
+    mapDir: mapDirPath,
     storage,
     clock,
     now,
@@ -993,10 +1009,14 @@ test("every storage key and every claims file sits under the item namespace", as
     for (const key of h.storage.map.keys()) {
       assert.ok(key.startsWith(`${NAMESPACE}/`), `storage key ${key} is under the namespace`)
     }
-    const files = readdirSync(h.dir)
-    assert.ok(files.length > 0, "the poll created claim files")
+    const entries = readdirSync(h.dir)
+    assert.ok(entries.length > 0, "the poll created claim files")
     assert.ok(h.dir.endsWith(join("claims", NAMESPACE)), "the claims directory is the namespace's")
-    for (const name of files) assert.ok(name.startsWith(`${permalinkHash(permalinkOf("C0PLATFORM", ts))}.`))
+    const directories = entries.filter((name) => statSync(join(h.dir, name)).isDirectory())
+    assert.deepEqual(directories, [MAP_DIR], "the item map's own lock directory is the one subdirectory")
+    for (const name of entries.filter((name) => !directories.includes(name))) {
+      assert.ok(name.startsWith(`${permalinkHash(permalinkOf("C0PLATFORM", ts))}.`))
+    }
   } finally {
     h.clean()
   }
@@ -1021,7 +1041,7 @@ test("the access token reaches the authorization header and nothing else the plu
 
     const produced = [
       JSON.stringify([...h.storage.map.entries()]),
-      ...readdirSync(h.dir).map((name) => readFileSync(join(h.dir, name), "utf8")),
+      ...filesUnder(h.dir).map((file) => readFileSync(file, "utf8")),
       ...h.prompts.map((prompt) => prompt.text),
       ...h.created.map((session) => session.title ?? ""),
       ...h.logs,
@@ -4568,5 +4588,58 @@ test("closeIssue is refused in flight while an adopt or a closeIssue of the same
     assert.equal(Object.keys(third.items()).length, 1, "one record")
   } finally {
     third.clean()
+  }
+})
+
+test("two processes closing different issues both keep their item record", async () => {
+  const h = harness()
+  try {
+    /** One unattended entry per issue number, each with its own key fields. */
+    const unattended = (number) =>
+      unattendedRow({
+        number,
+        url: `https://github.com/empiric-earth/almeida-slack-intake/issues/${number}`,
+        permalink: `https://nexar.slack.com/archives/C0IT/p1795194400990${number}`,
+        thread_ts: `1795194400.99900${number}`,
+      })
+    h.setPoller(pollerStatus([unattended(36), unattended(37)]))
+    seedQuiet(h)
+
+    // The left watcher pauses inside its item-map write, so the right watcher's
+    // close runs inside that window. Without a lock over the whole map, each
+    // writes its whole-map snapshot: the last write drops the other's record, and
+    // the close for the dropped record finds no item and leaves its issue open.
+    let reached
+    const leftAtBarrier = new Promise((resolve) => (reached = resolve))
+    let releaseLeft
+    const leftMayFinish = new Promise((resolve) => (releaseLeft = resolve))
+    const leftStorage = {
+      get: (key) => h.storage.get(key),
+      remove: (key) => h.storage.remove(key),
+      set: async (key, value) => {
+        if (key === KEYS.items) {
+          reached()
+          await leftMayFinish
+        }
+        return h.storage.set(key, value)
+      },
+    }
+    const left = h.newWatcher(leftStorage)
+    const right = h.newWatcher()
+    const closingLeft = left.closeIssue({ issueNumber: 36 })
+    await leftAtBarrier
+    const closingRight = right.closeIssue({ issueNumber: 37 })
+    await waitFor(() => h.created.length >= 2, "the right watcher to create its session")
+    await yieldTimes(30)
+    releaseLeft()
+    await Promise.all([closingLeft, closingRight])
+
+    const items = h.items()
+    assert.equal(items[unattended(36).permalink]?.sessionID, "ses_1", "the first close's record survives")
+    assert.equal(items[unattended(37).permalink]?.sessionID, "ses_2", "the second close's record survives")
+    assert.equal(Object.keys(items).length, 2, "both records are in the map")
+    assert.deepEqual(h.leftovers(), [], "both leftover files are removed")
+  } finally {
+    h.clean()
   }
 })

@@ -478,6 +478,11 @@ async function setup(context, spawnProcess, rendererOverride) {
     // Sessions whose close the watcher refused by event; `closeItem` reads it
     // so a refusal that beats the RPC answer is not overwritten.
     const refusedSessions = new Set()
+    // How many refusals the watcher has reported by event. An unattended close
+    // cannot name the session it just made — the call creates it, so its id is
+    // unknown here — so it treats any refusal that arrived while its call ran as
+    // its own: the event already showed the reason, and "closing" would hide it.
+    let refusalsSeen = 0
 
     /**
      * Close one item for good, on the user's `d` or a click on the Done hint:
@@ -564,9 +569,12 @@ async function setup(context, spawnProcess, rendererOverride) {
       // failure only adds a notice, so a stale answer never reopens a view the
       // user has since left.
       restoreOverview()
+      const refusalsBefore = refusalsSeen
       try {
         await rpc().closeIssue({ issueNumber: captured.issueNumber })
-        toast(`${PAGE_TITLE}: closing “${captured.title}”`)
+        // A refusal that arrived before the answer already told the user why;
+        // "closing" would overwrite it.
+        if (refusalsSeen === refusalsBefore) toast(`${PAGE_TITLE}: closing “${captured.title}”`)
       } catch (error) {
         const reason = unknownMethod(error) ? OLDER_SERVER_NOTICE : messageOf(error)
         toast(`${PAGE_TITLE}: ${reason}`, "error")
@@ -790,6 +798,7 @@ async function setup(context, spawnProcess, rendererOverride) {
     // left waiting for a close that never ran: the reason says what to do next.
     const unsubscribeRefused = context.client.rpc(SlackDirectorRpc).events.on("closeRefused", (notice) => {
       if (notice?.sessionID) refusedSessions.add(notice.sessionID)
+      refusalsSeen += 1
       toast(`${PAGE_TITLE}: ${notice?.reason ?? "the close was refused"}`, "error")
     })
     void refresh()

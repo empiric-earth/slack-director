@@ -336,6 +336,28 @@ export function createWatcher({
   }
 
   /**
+   * Write the item record of an adopted issue, one writer at a time. The
+   * seen-set entry goes first and the item map second, so a write that fails
+   * part-way stores no item record: there is nothing to take back, and the
+   * session the caller then removes is named by no record, whatever state the
+   * storage is in afterwards. The seen-set keeps the permalink either way, as it
+   * does when a session's record is dropped.
+   */
+  function recordAdopted(record) {
+    return serializedWrite(async () => {
+      const seen = new Set((await storage.get(KEYS.seen)) ?? [])
+      if (!seen.has(record.permalink)) {
+        seen.add(record.permalink)
+        await storage.set(KEYS.seen, [...seen])
+      }
+      const items = await readItems()
+      items[record.permalink] = record
+      await storage.set(KEYS.items, items)
+      changed()
+    })
+  }
+
+  /**
    * Replace one item record, one writer at a time, and only while the map still
    * holds a record for the permalink that still names the session the caller
    * read. The record is re-read inside the queue, so a removal or a replacement
@@ -1402,17 +1424,9 @@ export function createWatcher({
         recordFormat: RECORD_FORMAT,
       }
       try {
-        await recordItem(record)
+        await recordAdopted(record)
       } catch (error) {
         log(`adopt record write failed for issue #${number}: ${messageOf(error)}`)
-        // The record helper writes the item map before the seen-set: when the
-        // second write fails the first is already stored, so the rollback drops
-        // that record too, or a retry would be refused as already recorded.
-        try {
-          await dropSessionRecord(created.id)
-        } catch (dropError) {
-          log(`adopt record rollback failed for issue #${number}: ${messageOf(dropError)}`)
-        }
         if (await removeSessionFor(created.id)) issueLock.removeLeftover(key, created.id)
         return { refused: ADOPT_REFUSAL.record }
       }

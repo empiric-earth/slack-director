@@ -4232,7 +4232,7 @@ test("a thrown leftover write whose removal also fails names the session, logs i
   }
 })
 
-test("an adopt whose record write fails after the item map write leaves no record, and a retry succeeds", async () => {
+test("an adopt whose seen-set write fails leaves no record, and a retry succeeds", async () => {
   const h = harness()
   try {
     h.setPoller(pollerStatus())
@@ -4243,7 +4243,7 @@ test("an adopt whose record write fails after the item map write leaves no recor
     }
     const refused = await h.watcher.adopt({ issueNumber: 36 })
     assert.equal(refused.refused, ADOPT_REFUSAL.record, "the refusal says to press enter to try again")
-    assert.deepEqual(h.items(), {}, "the record the failed write stored is dropped again")
+    assert.deepEqual(h.items(), {}, "no item record is stored")
     assert.deepEqual(h.removed, ["ses_1"], "the created session is removed")
     assert.deepEqual(h.leftovers(), [], "no leftover file names it")
     assert.deepEqual(
@@ -4256,6 +4256,62 @@ test("an adopt whose record write fails after the item map write leaves no recor
     assert.ok(answer.sessionID, "a retry then succeeds")
     assert.equal(Object.keys(h.items()).length, 1, "one record")
     assert.equal(h.prompts.length, 1, "prompted once")
+  } finally {
+    h.clean()
+  }
+})
+
+test("an adopt whose item map write fails after the seen-set write leaves no record, and a retry succeeds", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    const realSet = h.storage.set
+    h.storage.set = async (key, value) => {
+      if (key === KEYS.items) throw new Error("item map write failed")
+      return realSet(key, value)
+    }
+    const refused = await h.watcher.adopt({ issueNumber: 36 })
+    assert.equal(refused.refused, ADOPT_REFUSAL.record, "the refusal says to press enter to try again")
+    assert.deepEqual(h.items(), {}, "no item record is stored")
+    assert.deepEqual(h.removed, ["ses_1"], "the created session is removed")
+    assert.deepEqual(h.leftovers(), [], "no leftover file names it")
+    h.storage.set = realSet
+    const answer = await h.watcher.adopt({ issueNumber: 36 })
+    assert.equal(answer.sessionID, "ses_2", "a retry then succeeds on a new session")
+    assert.deepEqual(Object.values(h.items()).map((record) => record.sessionID), ["ses_2"], "one record, naming it")
+    assert.equal(h.prompts.length, 1, "prompted once")
+    assert.deepEqual(h.removed, ["ses_1"], "no session beyond the failed one is removed")
+  } finally {
+    h.clean()
+  }
+})
+
+test("an adopt whose storage lets one item map write through and then fails every write leaves no record, and the recovered storage lets the retry succeed", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    const realSet = h.storage.set
+    let itemWrites = 0
+    h.storage.set = async (key, value) => {
+      if (key === KEYS.seen) throw new Error("seen-set write failed")
+      if (key === KEYS.items) {
+        itemWrites += 1
+        if (itemWrites > 1) throw new Error("item map write failed")
+      }
+      return realSet(key, value)
+    }
+    const refused = await h.watcher.adopt({ issueNumber: 36 })
+    assert.equal(refused.refused, ADOPT_REFUSAL.record, "the refusal says to press enter to try again")
+    assert.deepEqual(h.items(), {}, "no item record is stored, however many writes the storage refuses afterwards")
+    assert.deepEqual(h.removed, ["ses_1"], "the created session is removed")
+    assert.deepEqual(h.leftovers(), [], "no leftover file names it")
+    assert.equal(h.prompts.length, 0, "no prompt was sent")
+    h.storage.set = realSet
+    const answer = await h.watcher.adopt({ issueNumber: 36 })
+    assert.equal(answer.sessionID, "ses_2", "the retry is not refused as already recorded")
+    assert.deepEqual(Object.values(h.items()).map((record) => record.sessionID), ["ses_2"], "one record, naming it")
+    assert.equal(h.prompts.length, 1, "prompted once")
+    assert.deepEqual(h.leftovers(), [], "no leftover file remains")
   } finally {
     h.clean()
   }

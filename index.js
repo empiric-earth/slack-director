@@ -168,6 +168,15 @@ export default {
         if (result.refused) return context.error("refused", result.refused, { reason: result.refused })
         return result
       },
+      // Close an unattended row's issue: the call creates the issue's
+      // short-lived session, records it and starts the close flow on it, so it
+      // waits for the close to start; a refusal is the contract's own error and
+      // reaches the board as a toast.
+      closeIssue: async (input, context) => {
+        const result = await watcher.closeIssue(input)
+        if (result.refused) return context.error("refused", result.refused, { reason: result.refused })
+        return result
+      },
       markOpened: (input) => watcher.markOpened(input),
     })
     emitUpdated = () => {

@@ -47,6 +47,14 @@
 // so a call that dies or a rollback that could not remove its session leaves a
 // session the next call on the issue finds and removes.
 //
+// The `closeIssue` RPC gives the board's `d` on the same unattended row the
+// issue's own close: under the same issue lock it creates one short-lived
+// session on the configured agent, records it as the issue's item with no first
+// turn to wait for, and starts the close flow `done` uses. The close prompt, the
+// reply binding and the delete are unchanged, and the call answers once the
+// close has started; a close the flow refuses after the record exists keeps the
+// session and its record, so the row becomes a normal one the user can act on.
+//
 // The completion binds to the first execution: only a turn of a session this
 // instance started may complete the item, and only the first one to end, and
 // only when its reply names the issue it made. A turn that ended in error, a
@@ -89,6 +97,22 @@ export const ADOPT_REFUSAL = {
   record: "the session could not be recorded — press enter to try again",
   prompt: "the new session did not take its first prompt — press enter to try again",
   unconfigured: "the intake repo or the session directory is not configured — fix them in the settings dialog",
+}
+
+/**
+ * The reasons `closeIssue` answers with when it refuses. The causes are the ones
+ * `adopt` refuses on — an unattended entry's `url` is one of the fields a close
+ * needs — and each carries the remedy for the `d` key the user pressed. Each
+ * leaves no item record behind.
+ */
+export const CLOSE_REFUSAL = {
+  changed: ADOPT_REFUSAL.changed,
+  fields: ADOPT_REFUSAL.fields,
+  recorded: ADOPT_REFUSAL.recorded,
+  inFlight: ADOPT_REFUSAL.inFlight,
+  unconfigured: ADOPT_REFUSAL.unconfigured,
+  create: "the session could not be created — press d to try again",
+  record: "the session could not be recorded — press d to try again",
 }
 
 /** The events an item session's progress arrives in. */
@@ -1086,15 +1110,15 @@ export function createWatcher({
   }
 
   /** The issue a close names, or `none` while its record names none. */
-  const closeIssue = (close) =>
+  const closeIssueOf = (close) =>
     typeof close.record?.issueUrl === "string" && close.record.issueUrl !== "" ? close.record.issueUrl : "none"
 
   /** The one line a close writes when it starts, so a close in flight is visible. */
-  const logCloseStart = (close) => log(`close started: session ${close.sessionID} — issue ${closeIssue(close)}`)
+  const logCloseStart = (close) => log(`close started: session ${close.sessionID} — issue ${closeIssueOf(close)}`)
 
   /** The one line a close writes when it ends, with its outcome. */
   const logCloseEnd = (close, outcome) =>
-    log(`close ended: session ${close.sessionID} — issue ${closeIssue(close)} — ${outcome}`)
+    log(`close ended: session ${close.sessionID} — issue ${closeIssueOf(close)} — ${outcome}`)
 
   /** Tell the dialog a close did not run, so the user is not left waiting for it. */
   function notifyRefused(sessionID, reason) {
@@ -1450,6 +1474,127 @@ export function createWatcher({
   }
 
   /**
+   * Close one unattended intake issue through a short-lived session: find it
+   * among the last poller status's unattended entries, take its lock, clean its
+   * leftover sessions, create one session on the configured agent, record it as
+   * the issue's item with no first turn to wait for, and start the existing
+   * close flow on it. The close prompt, the reply binding and the delete stay as
+   * `done` has them, so the call answers once the close has started. Every
+   * refusal answers a reason and leaves no item record behind; a close the flow
+   * later refuses or fails keeps the session and its record, so the row becomes
+   * a normal item row the user can open or `d` again. The lock is released on
+   * every answer.
+   */
+  async function closeIssue(input = {}) {
+    const number = input?.issueNumber
+    if (!Number.isInteger(number)) return { refused: CLOSE_REFUSAL.changed }
+    const { config } = readConfig()
+    if (!usable(config)) return { refused: CLOSE_REFUSAL.unconfigured }
+    const poller = await readPoller()
+    const unattended = Array.isArray(poller.unattended) ? poller.unattended : []
+    const entry = unattended.find((row) => row?.number === number)
+    if (!entry) return { refused: CLOSE_REFUSAL.changed }
+    // The fields the record and the close prompt are built from: the close names
+    // the entry's `url` as the issue's URL, so an entry without one refuses too.
+    const permalink = textOr(entry.permalink, "")
+    const workspace = textOr(entry.workspace, "")
+    const channelID = textOr(entry.channel_id, "")
+    const threadTs = textOr(entry.thread_ts, "")
+    const issueUrl = textOr(entry.url, "")
+    if (permalink === "" || workspace === "" || channelID === "" || threadTs === "" || issueUrl === "") {
+      return { refused: CLOSE_REFUSAL.fields }
+    }
+    if (await itemNamesIssue(number, permalink)) return { refused: CLOSE_REFUSAL.recorded }
+    const key = issueHash(config.intake_repo, number)
+    const generation = issueLock.acquire(key)
+    if (generation === null) return { refused: CLOSE_REFUSAL.inFlight }
+    try {
+      const leftoverReason = await cleanLeftovers(key)
+      if (leftoverReason) return { refused: leftoverReason }
+      // Read the item map again: a call that finished while this one waited for
+      // the lock has recorded the issue, and it now has its session.
+      if (await itemNamesIssue(number, permalink)) return { refused: CLOSE_REFUSAL.recorded }
+      const title = neutralTitle({
+        channel: { label: textOr(entry.channel_name, textOr(entry.workspace, "")) },
+        ts: threadTs,
+        asker: textOr(entry.asker, ""),
+      })
+      let created
+      try {
+        created = await session.create({
+          title,
+          agent: config.session_agent,
+          location: { directory: config.session_directory },
+        })
+      } catch (error) {
+        log(`close session create failed for issue #${number}: ${messageOf(error)}`)
+        return { refused: CLOSE_REFUSAL.create }
+      }
+      // From the create's return the session is named by a leftover file of its
+      // own, as an adopt names its session, so a call that dies before its
+      // record write leaves a findable session behind.
+      let named
+      try {
+        named = issueLock.writeLeftover(key, created.id)
+      } catch (error) {
+        log(`close leftover write failed for issue #${number}: ${messageOf(error)}`)
+        named = false
+      }
+      if (!named) {
+        if (!(await removeSessionFor(created.id))) {
+          log(`a session made for issue #${number} could not be recorded or removed (${created.id})`)
+          return {
+            refused: `a session made for this issue could not be recorded or removed (${created.id}) — delete it in OpenCode`,
+          }
+        }
+        return { refused: CLOSE_REFUSAL.record }
+      }
+      const closedAt = new Date(now()).toISOString()
+      // A normal current-format record carrying the issue's URL: the close
+      // prompt names it, and the poller matches the record by number or
+      // permalink, so the issue leaves the unattended list while the close runs.
+      // No first turn is awaited, so no turn-end event completes this record;
+      // the poller's floor is the instant the session was made.
+      const record = {
+        permalink,
+        workspace,
+        channel: textOr(entry.channel_name, ""),
+        channelID,
+        ts: threadTs,
+        asker: textOr(entry.asker, ""),
+        flaggedAt: closedAt,
+        pollerFrom: closedAt,
+        adoptedAt: closedAt,
+        title,
+        sessionID: created.id,
+        issueNumber: number,
+        issueUrl,
+        firstTurnEndedAt: null,
+        firstTurnFailed: false,
+        permissionPending: false,
+        openedAt: null,
+        recordFormat: RECORD_FORMAT,
+      }
+      try {
+        await recordAdopted(record)
+      } catch (error) {
+        log(`close record write failed for issue #${number}: ${messageOf(error)}`)
+        if (await removeSessionFor(created.id)) issueLock.removeLeftover(key, created.id)
+        return { refused: CLOSE_REFUSAL.record }
+      }
+      // The existing close flow, unchanged: the session posts the close comment
+      // and closes the issue through sparta, and the plugin deletes the session
+      // and its record on the close turn's own proof. The call answers once the
+      // close has started, so the close prompt has been admitted by now.
+      await done({ sessionID: created.id })
+      issueLock.removeLeftover(key, created.id)
+      return {}
+    } finally {
+      issueLock.release(key, generation)
+    }
+  }
+
+  /**
    * Close one item for good: its own session closes its intake issue, and the
    * session is deleted only on the close turn's own proof. The call starts the
    * close and answers once it has started or refused it; the close itself runs
@@ -1603,5 +1748,5 @@ export function createWatcher({
     await storage.set(KEYS.suspended, {})
   }
 
-  return { poll, pollNow, status, items, getConfig, setConfig, markOpened, adopt, done, stop, observe, start, dropSessionRecord, applyIssueStates }
+  return { poll, pollNow, status, items, getConfig, setConfig, markOpened, adopt, closeIssue, done, stop, observe, start, dropSessionRecord, applyIssueStates }
 }

@@ -11,11 +11,12 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createClaims, createFence, issueHash, permalinkHash, STALE_MS } from "../src/claims.js"
 import { DEFAULT_SESSION_AGENT, fieldProblem } from "../src/config.js"
-import { itemFirstPrompt } from "../src/first-prompt.js"
+import { itemFirstPrompt, closePrompt } from "../src/first-prompt.js"
 import { SEARCH_TOOL, SLACK_MCP_URL } from "../src/slack-mcp.js"
 import { claimsDir, issueDir, KEYS, NAMESPACE, reissueDir } from "../src/state.js"
 import {
   ADOPT_REFUSAL,
+  CLOSE_REFUSAL,
   createWatcher,
   LEASE_MS,
   RECORD_FORMAT,
@@ -4314,5 +4315,258 @@ test("an adopt whose storage lets one item map write through and then fails ever
     assert.deepEqual(h.leftovers(), [], "no leftover file remains")
   } finally {
     h.clean()
+  }
+})
+
+// --- The closeIssue path: `d` on a row with no session. ---
+//
+// `closeIssue` closes one unattended row through a short-lived session: it takes
+// the issue's lock, creates one session on the configured agent, records it as
+// the issue's item with the entry's `url`, starts the existing close flow and
+// answers once that close has started. The close prompt, the reply binding and
+// the delete are `done`'s, so these tests drive the same fake session and context
+// the `d` close flow's tests do.
+
+/** Seed the run times of the session a closeIssue test is about to create. */
+const seedQuiet = (h) => {
+  h.session.onCreate = () => {
+    h.sessions.set(`ses_${h.created.length + 1}`, { time: quietTimes(NOW) })
+  }
+}
+
+test("closeIssue creates one session, records the entry's URL and starts the close prompt, with no first prompt", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    seedQuiet(h)
+    const answer = await h.watcher.closeIssue({ issueNumber: 36 })
+    assert.equal(answer.refused, undefined, "the call is not refused")
+    assert.equal(h.created.length, 1, "exactly one session create")
+    assert.equal(h.created[0].agent, DEFAULT_SESSION_AGENT, "on the configured session agent")
+    assert.deepEqual(h.created[0].location, { directory: h.config.session_directory }, "in the configured directory")
+
+    const entry = unattendedRow()
+    const record = h.items()[entry.permalink]
+    assert.ok(record, "one item record names the issue's permalink")
+    assert.equal(record.sessionID, h.created[0].id, "naming the session it made")
+    assert.equal(record.issueNumber, 36)
+    assert.equal(record.issueUrl, ADOPTED_ISSUE, "its issueUrl is the unattended entry's url")
+    assert.equal(record.permalink, entry.permalink)
+    assert.equal(record.recordFormat, RECORD_FORMAT, "a normal current-format record")
+    assert.equal(record.firstTurnFailed, false, "no first turn is awaited")
+
+    assert.equal(h.prompts.length, 1, "no first prompt, exactly one close prompt")
+    assert.equal(h.prompts[0].sessionID, h.created[0].id)
+    assert.equal(
+      h.prompts[0].text,
+      closePrompt(ADOPTED_ISSUE, h.config.intake_repo),
+      "the close prompt for that issueUrl",
+    )
+
+    assert.deepEqual(h.leftovers(), [], "its leftover file is removed once the record is written and the close started")
+    assert.deepEqual(
+      h.lockFiles().sort(),
+      [`${adoptKey()}.lock.0`, `${adoptKey()}.release.0`],
+      "the lock keeps its highest generation file and gains a release marker",
+    )
+
+    const served = (await h.watcher.items()).items
+    assert.equal(served.length, 1)
+    assert.equal(
+      schemaProblem(SlackDirectorRpc.methods.items.output.properties.items.items, served[0]),
+      undefined,
+      "the record is what the items RPC serves",
+    )
+  } finally {
+    h.clean()
+  }
+})
+
+test("a succeeded close turn of a closeIssue session removes the session once and drops its record", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    seedQuiet(h)
+    await h.watcher.closeIssue({ issueNumber: 36 })
+    const sessionID = h.created[0].id
+    const entry = unattendedRow()
+    const admitted = h.prompts.at(-1).id
+    h.contexts.set(sessionID, [closeMessage(admitted), replyMessage(`Closing the item.\n\nClosed: ${entry.url}`)])
+    h.changes.length = 0
+    await h.watcher.observe({ type: "session.execution.succeeded", data: { sessionID } })
+    assert.deepEqual(h.removed, [sessionID], "the session is removed once")
+    assert.equal(h.items()[entry.permalink], undefined, "the record leaves the map")
+    assert.deepEqual((await h.watcher.items()).items, [], "and the dialog reads no row")
+    assert.ok(h.changes.length > 0, "the change notice fired")
+  } finally {
+    h.clean()
+  }
+})
+
+test("a close turn that fails or names another issue leaves the session and its record and emits closeRefused", async () => {
+  const cases = [["session.execution.failed", undefined], ["session.execution.succeeded", "other"]]
+  for (const [type, reply] of cases) {
+    const h = harness()
+    try {
+      h.setPoller(pollerStatus())
+      seedQuiet(h)
+      await h.watcher.closeIssue({ issueNumber: 36 })
+      const sessionID = h.created[0].id
+      const entry = unattendedRow()
+      const admitted = h.prompts.at(-1).id
+      h.refusals.length = 0
+      h.contexts.set(sessionID, [
+        closeMessage(admitted),
+        replyMessage(
+          reply === "other" ? `Closed: https://github.com/empiric-earth/almeida-slack-intake/issues/99` : "done",
+        ),
+      ])
+      await h.watcher.observe({ type, data: { sessionID } })
+      assert.deepEqual(h.removed, [], `nothing is removed (${type})`)
+      assert.ok(h.items()[entry.permalink], `the record stays, so the row stays (${type})`)
+      assert.equal(h.refusals.length, 1, `the refusal reaches the board (${type})`)
+      assert.equal(h.refusals[0].sessionID, sessionID)
+    } finally {
+      h.clean()
+    }
+  }
+})
+
+test("a closeIssue whose record write fails after the session create removes that session and leaves no record", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    const realSet = h.storage.set
+    h.storage.set = async (key, value) => {
+      if (key === KEYS.items) throw new Error("item map write failed")
+      return realSet(key, value)
+    }
+    const refused = await h.watcher.closeIssue({ issueNumber: 36 })
+    assert.equal(refused.refused, CLOSE_REFUSAL.record, "the refusal says to press d to try again")
+    assert.deepEqual(h.items(), {}, "no item record is stored")
+    assert.deepEqual(h.removed, ["ses_1"], "the created session is removed")
+    assert.deepEqual(h.leftovers(), [], "no leftover file names it")
+    assert.equal(h.prompts.length, 0, "no close prompt is sent")
+    assert.deepEqual(
+      h.lockFiles().sort(),
+      [`${adoptKey()}.lock.0`, `${adoptKey()}.release.0`],
+      "the lock is released",
+    )
+  } finally {
+    h.clean()
+  }
+})
+
+test("closeIssue refuses an issue that is not in the poller's last unattended list", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus([]))
+    const answer = await h.watcher.closeIssue({ issueNumber: 36 })
+    assert.equal(answer.refused, CLOSE_REFUSAL.changed)
+    assert.equal(h.created.length, 0, "no session is created")
+    assert.deepEqual(h.items(), {}, "and no record is written")
+    const bad = await h.watcher.closeIssue({ issueNumber: "36" })
+    assert.equal(bad.refused, CLOSE_REFUSAL.changed, "a non-integer issue number is refused too")
+  } finally {
+    h.clean()
+  }
+})
+
+test("closeIssue refuses an unattended entry that lacks or empties any one of its five fields", async () => {
+  for (const missing of ["permalink", "workspace", "channel_id", "thread_ts", "url"]) {
+    for (const how of ["absent", "empty"]) {
+      const h = harness()
+      try {
+        const entry = unattendedRow()
+        if (how === "absent") delete entry[missing]
+        else entry[missing] = ""
+        h.setPoller(pollerStatus([entry]))
+        const answer = await h.watcher.closeIssue({ issueNumber: 36 })
+        assert.equal(answer.refused, CLOSE_REFUSAL.fields, `${missing} ${how} is refused`)
+        assert.equal(h.created.length, 0, `${missing} ${how} creates no session`)
+        assert.deepEqual(h.items(), {}, `${missing} ${how} writes no record`)
+      } finally {
+        h.clean()
+      }
+    }
+  }
+})
+
+test("closeIssue refuses an issue an item record already names, by number and by permalink", async () => {
+  for (const how of ["number", "permalink"]) {
+    const h = harness()
+    try {
+      h.setPoller(pollerStatus())
+      const record =
+        how === "number"
+          ? { ...adoptedRecord(h), issueNumber: 36, issueUrl: ADOPTED_ISSUE, permalink: "https://nexar.slack.com/archives/C0IT/p1795194400888000" }
+          : { ...adoptedRecord(h), issueNumber: 99 }
+      h.setItems({ [record.permalink]: record })
+      const answer = await h.watcher.closeIssue({ issueNumber: 36 })
+      assert.equal(answer.refused, CLOSE_REFUSAL.recorded, `a record naming the issue's ${how} refuses the close`)
+      assert.equal(h.created.length, 0, `no session is created (${how})`)
+      assert.equal(Object.keys(h.items()).length, 1, `the map still holds one record (${how})`)
+    } finally {
+      h.clean()
+    }
+  }
+})
+
+test("closeIssue is refused in flight while an adopt or a closeIssue of the same issue holds the claim", async () => {
+  // An adopt in this watcher holds the claim: the close is refused.
+  const first = harness()
+  try {
+    first.setPoller(pollerStatus())
+    let release
+    first.session.onCreate = () => new Promise((resolve) => (release = resolve))
+    const adopting = first.watcher.adopt({ issueNumber: 36 })
+    await waitFor(() => release !== undefined, "the adopt to reach its session create")
+    const refused = await first.watcher.closeIssue({ issueNumber: 36 })
+    assert.equal(refused.refused, CLOSE_REFUSAL.inFlight, "an adopt in flight refuses the close")
+    assert.equal(first.created.length, 0, "and the close creates nothing")
+    release()
+    await adopting
+  } finally {
+    first.clean()
+  }
+
+  // A closeIssue in this watcher holds the claim: the adopt is refused.
+  const second = harness()
+  try {
+    second.setPoller(pollerStatus())
+    let release
+    second.session.onCreate = () => new Promise((resolve) => (release = resolve))
+    const closing = second.watcher.closeIssue({ issueNumber: 36 })
+    await waitFor(() => release !== undefined, "the close to reach its session create")
+    const refused = await second.watcher.adopt({ issueNumber: 36 })
+    assert.equal(refused.refused, ADOPT_REFUSAL.inFlight, "a close in flight refuses the adopt")
+    assert.equal(second.created.length, 0, "and the adopt creates nothing")
+    release()
+    await closing
+  } finally {
+    second.clean()
+  }
+
+  // A closeIssue in a second watcher over the same storage: the first is refused.
+  const third = harness()
+  try {
+    third.setPoller(pollerStatus())
+    const left = third.newWatcher()
+    const right = third.newWatcher()
+    let release
+    third.session.onCreate = () => {
+      third.sessions.set(`ses_${third.created.length + 1}`, { time: quietTimes(NOW) })
+      return new Promise((resolve) => (release = resolve))
+    }
+    const closing = left.closeIssue({ issueNumber: 36 })
+    await waitFor(() => release !== undefined, "the first watcher to reach its session create")
+    const refused = await right.closeIssue({ issueNumber: 36 })
+    assert.equal(refused.refused, CLOSE_REFUSAL.inFlight, "the second watcher is refused in flight")
+    release()
+    await closing
+    assert.equal(third.created.length, 1, "only one session is created")
+    assert.equal(Object.keys(third.items()).length, 1, "one record")
+  } finally {
+    third.clean()
   }
 })

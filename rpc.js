@@ -10,11 +10,16 @@
 // settings dialog reads and writes the config through `getConfig` and
 // `setConfig`. A row with no session behind it is adopted with `adopt`: the
 // plugin creates the issue's item session, records it and sends the first
-// prompt, so the row becomes a normal one. The overview's `d` key closes one
-// item with `done`: the item's
-// own session closes its intake issue, and the plugin deletes the session on the
+// prompt, so the row becomes a normal one. That row's `d` closes its issue with
+// `closeIssue`: the plugin creates the issue's short-lived item session, records
+// it and starts the existing close flow on it, so the session closes the issue
+// and is deleted on the close turn's own proof. The overview's `d` key closes
+// one item with `done` when the row already has a session: the item's own
+// session closes its intake issue, and the plugin deletes the session on the
 // close turn's own proof, and a close it refuses reaches the dialog as the
 // `closeRefused` event, so the user is not left waiting for one that never ran.
+// `closeIssue` answers once that close has started; a close it refuses after
+// the session and its record exist reaches the dialog the same way as `done`'s.
 // The live state of an item's session — whether it is
 // running and whether it waits on a permission — is not here: the TUI reads that
 // from its own session data.
@@ -253,6 +258,30 @@ export const SlackDirectorRpc = {
         required: ["sessionID"],
         additionalProperties: false,
       },
+      errors: {
+        refused: {
+          type: "object",
+          properties: { reason: { type: "string" } },
+          required: ["reason"],
+          additionalProperties: false,
+        },
+      },
+    },
+    // Close one unattended intake issue through a short-lived session: create a
+    // session for it on the configured agent, record it as the issue's item and
+    // start the existing close flow on it, so the session closes the issue and
+    // is deleted on the close turn's own proof. The call answers once that close
+    // has started; every refusal carries the reason the board shows, and leaves
+    // no item record behind. A close the flow refuses after the record exists
+    // reaches the board as the `closeRefused` event.
+    closeIssue: {
+      input: {
+        type: "object",
+        properties: { issueNumber: { type: "integer" } },
+        required: ["issueNumber"],
+        additionalProperties: false,
+      },
+      output: emptyObject,
       errors: {
         refused: {
           type: "object",

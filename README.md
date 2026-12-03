@@ -144,16 +144,20 @@ reports messages it has not seen on that request's source, the row carries a
 issue's item and sends it the same first turn a flagged message gets, and the
 board opens it — so the row becomes a normal one the poller wakes from then on.
 A row it cannot adopt — its issue's yaml block is missing the fields a session
-needs — shows the reason and stays where it is. `d` still does nothing on that
-row: there is no session to close yet, and the issue is closed on GitHub when
-you are done with it. The row goes when a complete poll no longer lists the
-issue.
+needs — shows the reason and stays where it is. `d` closes it through a
+short-lived session: after the same confirm an item with a session shows, the
+plugin creates the issue's session, records it and sends it the same close
+prompt, and deletes the session and the row once that session's own reply names
+the issue as closed. A row it cannot close — the same missing fields, or a
+session already being made for it — shows the reason and stays where it is. The
+row goes when a complete poll no longer lists the issue.
 
 Keys: `↑` and `↓` move the selection, `enter` opens the item's session — and
 adopts an unattended row's issue when it has none — `i` opens its intake issue
 in your browser, `s` opens the Slack message, `r` polls now, `e` opens the
-settings dialog, `d` closes the item and deletes its session, and `esc` closes
-the dialog.
+settings dialog, `d` closes the item and deletes its session — on an unattended
+row it closes the issue through a short-lived session and lets the close flow
+delete it — and `esc` closes the dialog.
 
 Click Done or press `d` to close the item and delete its session. The confirm
 names the item and says the delete cannot be restored. Cancel or Esc returns to
@@ -162,6 +166,10 @@ starts the close; the item stays in the list until it is removed, and the
 overview comes straight back, so you can carry on. A close the watcher refuses,
 or a request that fails, keeps the item visible and shows the reason and what to
 do next; the overview stays usable, and you can try again through the confirm.
+On an unattended row the same confirm runs first, and the plugin creates the
+short-lived session that closes the issue and is deleted with it; a refusal
+keeps the row, and a later close the flow refuses reaches the board as the same
+notice.
 
 While you are in a session, the sidebar carries one line:
 `Slack Director  2 needs me · 1 blocked`.
@@ -256,8 +264,8 @@ stays.
   on the issue.
 - An open, in-scope issue whose session was deleted or archived is **unattended**:
   the poller still reads it — so a new message is noticed — but the poller never
-  wakes it, and a session is created for it only when you press `enter` on its
-  row. The overview's `Poller` line shows the
+  wakes it, and a session is created for it only when you press `enter` or `d` on
+  its row. The overview's `Poller` line shows the
   poller's last cycle (its time, the issues read, every issue whose read failed,
   the unattended count, a `gh` failure, a rate-limited read, a possibly cut
   list), and the status lists each unattended issue with its `permalink`, its
@@ -294,8 +302,9 @@ stays.
 - Deleting or archiving an item's session leaves its issue open and its row in
   the overview, marked `∅`: the poller keeps reading the issue and the dialog
   keeps showing its request state, and a session is created for it again only
-  when you press `enter` on its row. Its open issue is what holds the message in
-  place, so a removed item gets no second session unless you adopt it.
+  when you press `enter` or `d` on its row. Its open issue is what holds the
+  message in place, so a removed item gets no second session unless you adopt it
+  or close it with `d`.
 - After a complete flag scan, the watcher forgets a message whose flag is gone
   and whose issue is not open. A scan is complete when every connected Slack
   workspace's search ended with no error, no rate limit, a sign-in that held,
@@ -335,7 +344,10 @@ stays.
   once that session's own reply names the issue as closed. A turn running in the
   session is stopped. The confirm before it names the item and says the delete
   cannot be restored; cancelling returns to the same item, and the row stays
-  until the session is actually deleted.
+  until the session is actually deleted. On an unattended row the plugin creates
+  the issue's short-lived session first and runs the same close on it, so the
+  same confirm, the same prompt and the same delete apply to a row that had no
+  session of its own.
 - A session that is running, or one with a permission request pending, refuses
   the close and keeps its row: the close turn must be the only turn in the
   session. The dialog says the close was refused, and what to do next.

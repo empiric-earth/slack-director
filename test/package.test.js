@@ -348,7 +348,7 @@ test("the README install and uninstall steps match the Makefile", () => {
   }
 })
 
-test("the README describes enter on an unattended row as adopting and opening its session", () => {
+test("the README describes enter and d on an unattended row", () => {
   const readme = read("README.md")
   assert.ok(
     /`enter` adopts the issue/.test(readme),
@@ -364,8 +364,12 @@ test("the README describes enter on an unattended row as adopting and opening it
     "and none says an unattended issue is never given a new session",
   )
   assert.ok(
-    readme.includes("`d` still does nothing on that"),
-    "while `d` on that row still does nothing, until the close key handles it",
+    /`d` closes it through a\s+short-lived session/.test(readme),
+    "and that `d` on that row closes its issue through a short-lived session",
+  )
+  assert.ok(
+    !/`d` still does nothing/.test(readme) && !/`d` does nothing/.test(readme),
+    "no README sentence says `d` does nothing on such a row",
   )
 })
 
@@ -878,6 +882,8 @@ test("every RPC handler answers what the contract's own schema for it describes"
         // No poller cycle has run in this fixture, so the issue is not in an
         // unattended list: `adopt` answers its declared refusal and writes nothing.
         adopt: { issueNumber: 41 },
+        // The same fixture: `closeIssue` answers its declared refusal too.
+        closeIssue: { issueNumber: 41 },
         done: { sessionID: "ses_fixture" },
         markOpened: { sessionID: "ses_fixture" },
       }

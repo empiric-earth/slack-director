@@ -4177,3 +4177,86 @@ test("an unwritable leftover file whose removal also fails names the session and
     h.clean()
   }
 })
+
+test("an adopt whose leftover file write throws removes the session it made", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    const lock = h.newFence()
+    lock.writeLeftover = () => {
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" })
+    }
+    const watcher = h.newWatcher(undefined, lock)
+    const refused = await watcher.adopt({ issueNumber: 36 })
+    assert.equal(refused.refused, ADOPT_REFUSAL.record, "the thrown error is a refusal, not a crash")
+    assert.deepEqual(h.items(), {}, "no record is written")
+    assert.deepEqual(h.removed, ["ses_1"], "the session it just made is removed")
+    assert.deepEqual(
+      h.lockFiles().sort(),
+      [`${adoptKey()}.lock.0`, `${adoptKey()}.release.0`],
+      "the lock is released on the answer",
+    )
+  } finally {
+    h.clean()
+  }
+})
+
+test("a thrown leftover write whose removal also fails names the session, logs it and releases the lock", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    h.session.onRemove = async ({ sessionID }) => {
+      throw new Error(`remove refused (${sessionID})`)
+    }
+    const lock = h.newFence()
+    lock.writeLeftover = () => {
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" })
+    }
+    const watcher = h.newWatcher(undefined, lock)
+    const refused = await watcher.adopt({ issueNumber: 36 })
+    assert.equal(
+      refused.refused,
+      "a session made for this issue could not be recorded or removed (ses_1) — delete it in OpenCode",
+      "the refusal names the session and the remedy",
+    )
+    assert.deepEqual(h.items(), {}, "no record is written")
+    assert.ok(h.logs.some((line) => line.includes("ses_1")), "the log names the session")
+    assert.deepEqual(h.leftovers(), [], "no leftover file names it")
+    assert.deepEqual(
+      h.lockFiles().sort(),
+      [`${adoptKey()}.lock.0`, `${adoptKey()}.release.0`],
+      "the lock is released",
+    )
+  } finally {
+    h.clean()
+  }
+})
+
+test("an adopt whose record write fails after the item map write leaves no record, and a retry succeeds", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    const realSet = h.storage.set
+    h.storage.set = async (key, value) => {
+      if (key === KEYS.seen) throw new Error("seen-set write failed")
+      return realSet(key, value)
+    }
+    const refused = await h.watcher.adopt({ issueNumber: 36 })
+    assert.equal(refused.refused, ADOPT_REFUSAL.record, "the refusal says to press enter to try again")
+    assert.deepEqual(h.items(), {}, "the record the failed write stored is dropped again")
+    assert.deepEqual(h.removed, ["ses_1"], "the created session is removed")
+    assert.deepEqual(h.leftovers(), [], "no leftover file names it")
+    assert.deepEqual(
+      h.lockFiles().sort(),
+      [`${adoptKey()}.lock.0`, `${adoptKey()}.release.0`],
+      "the lock is released",
+    )
+    h.storage.set = realSet
+    const answer = await h.watcher.adopt({ issueNumber: 36 })
+    assert.ok(answer.sessionID, "a retry then succeeds")
+    assert.equal(Object.keys(h.items()).length, 1, "one record")
+    assert.equal(h.prompts.length, 1, "prompted once")
+  } finally {
+    h.clean()
+  }
+})

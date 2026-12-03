@@ -8,7 +8,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import * as nodeFs from "node:fs"
-import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createFence, holderIsGone, issueHash, permalinkHash, processIdentity } from "../src/claims.js"
@@ -159,6 +159,79 @@ test("holderIsGone reads the identity a generation file carries", () => {
   assert.equal(holderIsGone(holder(60, "200", "ns:other"), fs), false, "a holder in another namespace keeps its lock")
   assert.equal(holderIsGone(holder(60, "", mine), fs), false, "a holder whose own state cannot be read keeps its lock")
   assert.equal(holderIsGone(undefined, fs), false, "a file that carries no identity keeps the lock")
+})
+
+test("a holder whose process state cannot be read keeps its lock, and one that is gone does not", () => {
+  const mine = "ns:mine"
+  const stat = (pid, start) => `${pid} (node) S${" 0".repeat(18)} ${start}`
+  const unreadable = {
+    readlinkSync: (path) => (path === `/proc/${process.pid}/ns/pid` ? mine : "ns:other"),
+    readFileSync: (path) => {
+      if (path === "/proc/60/stat") return stat(60, "200")
+      // The process has an entry but its state cannot be read: EACCES is not
+      // proof of death, so a holder it names keeps its lock.
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" })
+    },
+  }
+  assert.equal(holderIsGone(holder(60, "200", mine), unreadable), false, "a live holder is not gone")
+  assert.equal(holderIsGone(holder(70, "200", mine), unreadable), false, "an unreadable holder keeps its lock")
+})
+
+test("a fence never takes a lock from a holder whose state cannot be read", () => {
+  const f = fixture()
+  const mine = "ns:test"
+  const unreadable = {
+    ...nodeFs,
+    readlinkSync: (path) => (path === `/proc/${process.pid}/ns/pid` ? mine : "ns:other"),
+    readFileSync: () => {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" })
+    },
+  }
+  const alive = f.fence({ identity: () => holder(10, "1", mine) })
+  const other = f.fence({ identity: () => holder(20, "1", mine), gone: (entry) => holderIsGone(entry, unreadable) })
+  try {
+    assert.equal(alive.acquire(KEY), 0, "the first caller takes generation 0")
+    f.age()
+    assert.equal(other.acquire(KEY), null, "an unreadable holder keeps the lock, however old its file is")
+    assert.deepEqual(lockNames(f.dir), [`${KEY}.lock.0`], "and no second generation appears")
+  } finally {
+    f.clean()
+  }
+})
+
+test("a generation is published complete, so a failed publish leaves no blocking highest generation", () => {
+  const f = fixture()
+  // The temporary file is written, then the link into the final name fails, as
+  // a process that dies between the two steps leaves it: no partial generation
+  // file becomes visible, so the next caller is not blocked by a broken lock.
+  const interrupted = {
+    ...nodeFs,
+    linkSync: () => {
+      throw Object.assign(new Error("interrupted"), { code: "ENOENT" })
+    },
+  }
+  const crashed = f.fence({ identity: () => holder(10), fs: interrupted })
+  const fresh = f.fence({ identity: () => holder(20), gone: () => true })
+  try {
+    assert.throws(() => crashed.acquire(KEY), "the failed publish is reported")
+    assert.deepEqual(lockNames(f.dir), [], "no generation file became visible")
+    assert.equal(fresh.acquire(KEY), 0, "the next caller acquires generation 0, even judging the holder gone")
+    assert.deepEqual(lockNames(f.dir), [`${KEY}.lock.0`], "and only its own generation file is left")
+  } finally {
+    f.clean()
+  }
+})
+
+test("a temporary file a caller left behind never blocks the lock", () => {
+  const f = fixture()
+  writeFileSync(join(f.dir, `${KEY}.lock.0.${"0".repeat(8)}.tmp`), "{}")
+  const fresh = f.fence({ identity: () => holder(10) })
+  try {
+    assert.equal(fresh.acquire(KEY), 0, "the lock is acquired beside a leftover temporary file")
+    assert.deepEqual(lockNames(f.dir), [`${KEY}.lock.0`], "only the generation file is visible")
+  } finally {
+    f.clean()
+  }
 })
 
 test("processIdentity carries this process's namespace, id and start time", () => {

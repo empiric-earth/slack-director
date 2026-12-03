@@ -1357,8 +1357,17 @@ export function createWatcher({
       }
       // From the create's return the session is named by a leftover file of its
       // own, so a call that dies before its record write leaves a findable
-      // session behind.
-      if (!issueLock.writeLeftover(key, created.id)) {
+      // session behind. A write that fails — a returned false, or a thrown
+      // filesystem error such as ENOSPC or EACCES — is the same: the session
+      // this call just made is removed again.
+      let named
+      try {
+        named = issueLock.writeLeftover(key, created.id)
+      } catch (error) {
+        log(`adopt leftover write failed for issue #${number}: ${messageOf(error)}`)
+        named = false
+      }
+      if (!named) {
         if (!(await removeSessionFor(created.id))) {
           log(`a session made for issue #${number} could not be recorded or removed (${created.id})`)
           return {
@@ -1396,6 +1405,14 @@ export function createWatcher({
         await recordItem(record)
       } catch (error) {
         log(`adopt record write failed for issue #${number}: ${messageOf(error)}`)
+        // The record helper writes the item map before the seen-set: when the
+        // second write fails the first is already stored, so the rollback drops
+        // that record too, or a retry would be refused as already recorded.
+        try {
+          await dropSessionRecord(created.id)
+        } catch (dropError) {
+          log(`adopt record rollback failed for issue #${number}: ${messageOf(dropError)}`)
+        }
         if (await removeSessionFor(created.id)) issueLock.removeLeftover(key, created.id)
         return { refused: ADOPT_REFUSAL.record }
       }

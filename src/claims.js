@@ -36,25 +36,33 @@ function pidNamespace(fs, pid) {
   }
 }
 
+/** A process whose state exists but cannot be read: not proof that it is gone. */
+const UNREADABLE = Symbol("unreadable process state")
+
 /**
- * The start time of one process — field 22 of `/proc/<pid>/stat` — or undefined
- * when the process is gone or the field cannot be read. The command name sits in
- * parentheses as field 2 and may hold spaces, so the fields are counted from the
- * closing parenthesis: the start time is the twentieth field after it.
+ * The start time of one process — field 22 of `/proc/<pid>/stat` — `undefined`
+ * when there is no such process, or `UNREADABLE` when its state cannot be read.
+ * The command name sits in parentheses as field 2 and may hold spaces, so the
+ * fields are counted from the closing parenthesis: the start time is the
+ * twentieth field after it.
  */
 function processStart(fs, pid) {
+  let stat
   try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8")
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
-    return fields[19]
-  } catch {
-    return undefined
+    stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8")
+  } catch (error) {
+    // A missing `/proc/<pid>` entry means the process is gone; any other
+    // failure — a permission error, an I/O error — leaves its state unknown.
+    return error?.code === "ENOENT" ? undefined : UNREADABLE
   }
+  const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]
+  return typeof start === "string" && start !== "" ? start : UNREADABLE
 }
 
 /** The identity of this process: its PID namespace, its id and its start time. */
 export function processIdentity(fs = nodeFs) {
-  return { namespace: pidNamespace(fs, process.pid), pid: process.pid, start: processStart(fs, process.pid) }
+  const start = processStart(fs, process.pid)
+  return { namespace: pidNamespace(fs, process.pid), pid: process.pid, start: start === UNREADABLE ? undefined : start }
 }
 
 /**
@@ -80,6 +88,7 @@ export function holderIsGone(holder, fs = nodeFs) {
   if (holder.namespace !== mine) return false
   if (typeof holder.start !== "string" || holder.start === "") return false
   const start = processStart(fs, holder.pid)
+  if (start === UNREADABLE) return false
   return start === undefined || start !== holder.start
 }
 
@@ -249,6 +258,8 @@ export function createFence({
   dir,
   fs = nodeFs,
   now = Date.now,
+  randomID = randomUUID,
+  staleMs = STALE_MS,
   identity = () => processIdentity(fs),
   gone = (holder) => holderIsGone(holder, fs),
 }) {
@@ -274,20 +285,45 @@ export function createFence({
     }
   }
 
+  /**
+   * Publish `text` at `file` complete before it is visible: write a temporary
+   * file, then hard-link it into place. A crash between the two steps leaves the
+   * temporary file alone, so no partial generation file ever becomes visible and
+   * no later call is blocked by an identity it cannot read. Answers false only
+   * when `file` already exists; every other failure throws.
+   */
   function writeExclusive(file, text) {
+    const temp = `${file}.${randomID()}.tmp`
     try {
-      fs.writeFileSync(file, text, { flag: "wx" })
-      return true
+      fs.writeFileSync(temp, text)
     } catch (error) {
+      fs.rmSync(temp, { force: true })
+      throw error
+    }
+    try {
+      fs.linkSync(temp, file)
+    } catch (error) {
+      fs.rmSync(temp, { force: true })
       if (error?.code === "EEXIST") return false
       throw error
+    }
+    fs.rmSync(temp, { force: true })
+    return true
+  }
+
+  /** Remove temporary files a caller left behind before its link, once stale. */
+  function removeStaleTemporaries() {
+    for (const name of names()) {
+      if (!name.endsWith(".tmp")) continue
+      const info = stat(join(dir, name))
+      if (info && now() - info.mtimeMs > staleMs) fs.rmSync(join(dir, name), { force: true })
     }
   }
 
   function generations(key) {
     const prefix = `${key}.lock.`
     return names()
-      .filter((name) => name.startsWith(prefix))
+      .filter((name) => name.startsWith(prefix) && !name.endsWith(".tmp"))
       .map((name) => Number(name.slice(prefix.length)))
       .filter((value) => Number.isInteger(value) && value >= 0)
       .sort((a, b) => a - b)
@@ -316,6 +352,7 @@ export function createFence({
    */
   function acquire(key) {
     ensureDir()
+    removeStaleTemporaries()
     const listed = generations(key)
     let target
     if (listed.length === 0) {
@@ -361,7 +398,7 @@ export function createFence({
   function leftovers(key) {
     const prefix = `${key}.leftover.`
     return names()
-      .filter((name) => name.startsWith(prefix))
+      .filter((name) => name.startsWith(prefix) && !name.endsWith(".tmp"))
       .map((name) => name.slice(prefix.length))
   }
 

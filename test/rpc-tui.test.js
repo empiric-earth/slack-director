@@ -35,7 +35,6 @@ import {
 } from "../src/page.js"
 import tui, {
   COMMAND_ID,
-  NO_SESSION_CLOSE_NOTICE,
   OLDER_SERVER_NOTICE,
   SETTINGS_COMMAND_ID,
   createTui,
@@ -193,6 +192,8 @@ function fakeTuiContext({
   confirmAnswer,
   adoptAnswer,
   adoptRejection,
+  closeIssueAnswer,
+  closeIssueRejection,
 } = {}) {
   // The item map the contract serves. `setItems` swaps it, so a test drives a
   // refresh with rows that appeared, reordered or left.
@@ -214,6 +215,7 @@ function fakeTuiContext({
   const confirms = []
   const doneInputs = []
   const adoptInputs = []
+  const closeIssueInputs = []
   const dialogs = []
   const dialogSettings = []
   const cleared = []
@@ -293,6 +295,12 @@ function fakeTuiContext({
             if (adoptRejection) throw adoptRejection
             return adoptAnswer ?? { sessionID: ADOPTED_SESSION }
           },
+          async closeIssue(input) {
+            calls.push("closeIssue")
+            closeIssueInputs.push(input)
+            if (closeIssueRejection) throw closeIssueRejection
+            return closeIssueAnswer ?? {}
+          },
           async done(input) {
             calls.push("done")
             doneInputs.push(input)
@@ -330,6 +338,7 @@ function fakeTuiContext({
     confirms,
     doneInputs,
     adoptInputs,
+    closeIssueInputs,
     dialogs,
     dialogSettings,
     cleared,
@@ -480,6 +489,7 @@ test("the RPC contract defines every method and every event with a schema", () =
   assert.equal(SlackDirectorRpc.id, "slack-director")
   assert.deepEqual(Object.keys(SlackDirectorRpc.methods).sort(), [
     "adopt",
+    "closeIssue",
     "done",
     "getConfig",
     "items",
@@ -558,6 +568,25 @@ test("the RPC contract defines every method and every event with a schema", () =
   )
   assert.match(schemaProblem(adopt.errors.refused, {}), /has no reason/)
   assert.equal(adopt.errors.refused.additionalProperties, false)
+
+  // The closeIssue method: the same issue number in, an empty answer out, and
+  // one refusal that carries the reason.
+  const closeIssue = SlackDirectorRpc.methods.closeIssue
+  assert.deepEqual(closeIssue.input.required, ["issueNumber"], "closeIssue takes the row's issue number")
+  assert.equal(closeIssue.input.properties.issueNumber.type, "integer", "and only that")
+  assert.equal(closeIssue.input.additionalProperties, false)
+  assert.equal(schemaProblem(closeIssue.input, { issueNumber: 36 }), undefined)
+  assert.match(schemaProblem(closeIssue.input, { issueNumber: "36" }), /issueNumber is not an integer/)
+  assert.match(schemaProblem(closeIssue.input, { issueNumber: 36, extra: true }), /undeclared extra/)
+  assert.equal(schemaProblem(closeIssue.output, {}), undefined, "an empty answer fits the output")
+  assert.match(schemaProblem(closeIssue.output, { sessionID: "ses_1" }), /undeclared sessionID/)
+  assert.equal(
+    schemaProblem(closeIssue.errors.refused, { reason: "this issue already has a session — press r to refresh" }),
+    undefined,
+    "a refusal carries the reason the board shows",
+  )
+  assert.match(schemaProblem(closeIssue.errors.refused, {}), /has no reason/)
+  assert.equal(closeIssue.errors.refused.additionalProperties, false)
 })
 
 test("the contract's config schema carries the flag emoji and the session agent, and not the retired field", () => {
@@ -839,8 +868,8 @@ test("the board shows the rollback and leftover reasons the adopt path answers w
   }
 })
 
-test("d on an unattended row still closes nothing", async () => {
-  const fake = fakeTuiContext({ status: STATUS_WITH_POLLER, items: [] })
+test("d on an unattended row confirms and closes its issue through closeIssue", async () => {
+  const fake = fakeTuiContext({ status: STATUS_WITH_POLLER, items: [], confirmAnswer: true })
   await renderedTui().setup(fake.context)
   await fake.layers[0].commands[0].run()
   renderDialog(fake.dialogs)
@@ -848,9 +877,106 @@ test("d on an unattended row still closes nothing", async () => {
 
   modal.commands.find((entry) => entry.bind === "d").run()
   await tick()
-  assert.deepEqual(fake.doneInputs, [], "no close is requested")
-  assert.deepEqual(fake.confirms, [], "and no confirm is asked for it")
-  assert.ok(fake.toasts.at(-1).message.includes(NO_SESSION_CLOSE_NOTICE), "the dialog says the issue is closed on GitHub")
+  assert.equal(fake.confirms.length, 1, "the key asks one confirm")
+  assert.match(fake.confirms[0].message, /child sessions/i, "the confirm is the one a row with a session shows")
+  assert.deepEqual(fake.closeIssueInputs, [{ issueNumber: UNATTENDED.number }], "the row's own issue number is closed")
+  assert.deepEqual(fake.doneInputs, [], "the item's own close is not called for a row with no session")
+  assert.ok(
+    fake.toasts.at(-1).message.includes(`closing “${UNATTENDED.title}”`),
+    "and the board says it is closing the row",
+  )
+  assert.ok(fake.navigations.length === 0, "closing the row opens no session")
+
+  // The footer's own Done control runs the same operation.
+  const second = fakeTuiContext({ status: STATUS_WITH_POLLER, items: [], confirmAnswer: true })
+  await renderedRecordedTui([]).setup(second.context)
+  await second.layers[0].commands[0].run()
+  clickDone(renderDialog(second.dialogs))
+  await tick()
+  assert.deepEqual(second.closeIssueInputs, [{ issueNumber: UNATTENDED.number }], "a click on the control closes too")
+})
+
+test("a cancel at the unattended row's confirm calls nothing and keeps the overview up", async () => {
+  const fake = fakeTuiContext({ status: STATUS_WITH_POLLER, items: [], confirmAnswer: false })
+  await renderedTui().setup(fake.context)
+  await fake.layers[0].commands[0].run()
+  renderDialog(fake.dialogs)
+  const dialogsBefore = fake.dialogs.length
+  const liveBefore = liveModalLayers(fake).length
+  assert.equal(liveBefore, 1, "the overview's own keys are live before the key")
+
+  modalLayer(fake.layers).commands.find((entry) => entry.bind === "d").run()
+  await tick()
+  assert.equal(fake.confirms.length, 1, "the cancel answers the confirm")
+  assert.deepEqual(fake.closeIssueInputs, [], "no close is requested on a cancel")
+  assert.deepEqual(fake.doneInputs, [], "and no item close either")
+  assert.equal(fake.dialogs.length, dialogsBefore + 1, "the overview is shown again after the cancel")
+  const restored = renderDialog(fake.dialogs)
+  assert.equal(liveModalLayers(fake).length, liveBefore, "and its own keys are live again")
+  assert.ok(rowLines(restored).length > 0, "the restored overview still draws the row")
+})
+
+test("a refused closeIssue shows its reason and keeps the overview up on the row", async () => {
+  const reason = "this issue already has a session — press r to refresh"
+  const fake = fakeTuiContext({
+    status: STATUS_WITH_POLLER,
+    items: [],
+    confirmAnswer: true,
+    closeIssueRejection: new Error(reason),
+  })
+  await renderedTui().setup(fake.context)
+  await fake.layers[0].commands[0].run()
+  renderDialog(fake.dialogs)
+
+  modalLayer(fake.layers).commands.find((entry) => entry.bind === "d").run()
+  await tick()
+  assert.ok(fake.toasts.at(-1).message.includes(reason), "the dialog shows the reason the call refused with")
+  assert.ok(fake.cleared.length <= 1, "the overview stays up, so the row is still there to act on")
+})
+
+test("a refusal event that arrives before the closeIssue answer is not overwritten by the closing toast", async () => {
+  const { context, layers, dialogs, toasts, eventHandlers } = fakeTuiContext({
+    status: STATUS_WITH_POLLER,
+    items: [],
+    confirmAnswer: true,
+  })
+  const base = context.client.rpc
+  context.client.rpc = (definition) => ({
+    ...base(definition),
+    async closeIssue() {
+      // The watcher can refuse the close before its call answers, for example
+      // when sending the close prompt fails: the event shows the reason, and the
+      // unattended path must not write "closing" over it.
+      const refused = eventHandlers.find(([name]) => name === "closeRefused")
+      refused[1]({ sessionID: "ses_new", reason: "the session could not be read — try again" })
+      return {}
+    },
+  })
+  await renderedTui().setup(context)
+  await layers[0].commands[0].run()
+  renderDialog(dialogs)
+  modalLayer(layers).commands.find((command) => command.bind === "d").run()
+  await tick()
+  assert.equal(toasts.at(-1).variant, "error", "the refusal stays the last toast")
+  assert.match(toasts.at(-1).message, /try again/, "and it still says what to do next")
+  assert.equal(toasts.some((toast) => /closing/.test(toast.message)), false, "no closing toast follows a refusal")
+})
+
+test("d on an unattended row whose server part has no closeIssue says to reload OpenCode", async () => {
+  const older = Object.assign(new Error("unknown method: closeIssue"), { code: "UNKNOWN_METHOD" })
+  const fake = fakeTuiContext({
+    status: STATUS_WITH_POLLER,
+    items: [],
+    confirmAnswer: true,
+    closeIssueRejection: older,
+  })
+  await renderedTui().setup(fake.context)
+  await fake.layers[0].commands[0].run()
+  renderDialog(fake.dialogs)
+
+  modalLayer(fake.layers).commands.find((entry) => entry.bind === "d").run()
+  await tick()
+  assert.ok(fake.toasts.at(-1).message.includes(OLDER_SERVER_NOTICE), "the toast says to reload OpenCode")
 })
 
 test("i and s on an unattended row open its issue and its message from the poller's status", async () => {

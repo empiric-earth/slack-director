@@ -47,6 +47,14 @@
 // so a call that dies or a rollback that could not remove its session leaves a
 // session the next call on the issue finds and removes.
 //
+// The `closeIssue` RPC gives the board's `d` on the same unattended row the
+// issue's own close: under the same issue lock it creates one short-lived
+// session on the configured agent, records it as the issue's item with no first
+// turn to wait for, and starts the close flow `done` uses. The close prompt, the
+// reply binding and the delete are unchanged, and the call answers once the
+// close has started; a close the flow refuses after the record exists keeps the
+// session and its record, so the row becomes a normal one the user can act on.
+//
 // The completion binds to the first execution: only a turn of a session this
 // instance started may complete the item, and only the first one to end, and
 // only when its reply names the issue it made. A turn that ended in error, a
@@ -61,7 +69,7 @@ import { DEFAULT_POLL_SECONDS } from "./config.js"
 import { itemFirstPrompt, closePrompt, refreshPrompt } from "./first-prompt.js"
 import { closeReply, contextMessages, parseReply, replyText } from "./reply.js"
 import { flagIdentity, REQUEST_TIMEOUT_MS, searchFlagged, SLACK_MCP_URL } from "./slack-mcp.js"
-import { issueDir, KEYS, LEASE_MS } from "./state.js"
+import { issueDir, KEYS, LEASE_MS, mapDir } from "./state.js"
 import { inWorkHours } from "./work-hours.js"
 
 export { LEASE_MS }
@@ -89,6 +97,22 @@ export const ADOPT_REFUSAL = {
   record: "the session could not be recorded — press enter to try again",
   prompt: "the new session did not take its first prompt — press enter to try again",
   unconfigured: "the intake repo or the session directory is not configured — fix them in the settings dialog",
+}
+
+/**
+ * The reasons `closeIssue` answers with when it refuses. The causes are the ones
+ * `adopt` refuses on — an unattended entry's `url` is one of the fields a close
+ * needs — and each carries the remedy for the `d` key the user pressed. Each
+ * leaves no item record behind.
+ */
+export const CLOSE_REFUSAL = {
+  changed: ADOPT_REFUSAL.changed,
+  fields: ADOPT_REFUSAL.fields,
+  recorded: ADOPT_REFUSAL.recorded,
+  inFlight: ADOPT_REFUSAL.inFlight,
+  unconfigured: ADOPT_REFUSAL.unconfigured,
+  create: "the session could not be created — press d to try again",
+  record: "the session could not be recorded — press d to try again",
 }
 
 /** The events an item session's progress arrives in. */
@@ -128,11 +152,28 @@ const NO_REISSUE = {
 const emptyToday = () => ({ flagged: 0, nextStepsPosted: 0, skipped: 0 })
 
 /**
- * One writer at a time. Plugin storage offers get and set and no
- * compare-and-set, so two polls that both read the item map or the seen-set and
- * then write it back lose the first writer's change. Every host context gets
- * its own storage object over the same plugin namespace, so the queue is one
- * per process and not one per storage object.
+ * The lock key of the item map. The map is one stored value every server
+ * process reads and writes whole, so its writers take one lock under the holder
+ * fence, in a claim subdirectory of its own, keyed by this name rather than by
+ * an intake issue: the issue locks protect one issue, and an action on one issue
+ * must not write its whole-map snapshot over another process's record for a
+ * different issue.
+ */
+const ITEM_MAP_KEY = "item-map"
+
+/** How long a map writer waits before it asks for the free map lock again. */
+const MAP_LOCK_RETRY_MS = 5
+
+/**
+ * One writer at a time for the writes that are not the item map. Plugin storage
+ * offers get and set and no compare-and-set, so two calls that both read a
+ * stored value and write it back lose the first writer's change. This queue
+ * serializes them within one process. Every item-map write goes through the
+ * map's own lock below instead, which serializes map writers in this process and
+ * across processes alike, because the map is one value every server process
+ * rewrites whole. Every host context gets its own storage object over the same
+ * plugin namespace, so the queue is one per process and not one per storage
+ * object.
  */
 let writeQueue = Promise.resolve()
 
@@ -218,6 +259,11 @@ export function createWatcher({
   // holder fence, in the claim subdirectory every server process shares. A
   // watcher built without one locks the plugin's own issue directory.
   issueLock = createFence({ dir: issueDir() }),
+  // The item map's own lock: every read-modify-write of the map takes it, so a
+  // process writing a different issue's record never writes its whole-map
+  // snapshot over this process's record. A watcher built without one locks the
+  // plugin's own map directory.
+  itemMapLock = createFence({ dir: mapDir() }),
   owner = randomUUID(),
 }) {
   // The item sessions this instance started and whose first turn it is still
@@ -247,6 +293,27 @@ export function createWatcher({
       onChange()
     } catch (error) {
       log(`the change notice failed: ${messageOf(error)}`)
+    }
+  }
+
+  /**
+   * Run one read-modify-write of the item map while no other writer, in this
+   * process or another, holds the map lock. The lock passes on only when its
+   * holder releases it or its process is gone, so two processes acting on
+   * different issues serialize: neither writes its whole-map snapshot over the
+   * other's record. A caller that finds the lock held waits and asks again; a
+   * map transaction is short, so the wait ends when the holder releases.
+   */
+  async function withItemMapLock(work) {
+    let generation = itemMapLock.acquire(ITEM_MAP_KEY)
+    while (generation === null) {
+      await new Promise((resolve) => setTimeout(resolve, MAP_LOCK_RETRY_MS))
+      generation = itemMapLock.acquire(ITEM_MAP_KEY)
+    }
+    try {
+      return await work()
+    } finally {
+      itemMapLock.release(ITEM_MAP_KEY, generation)
     }
   }
 
@@ -322,7 +389,7 @@ export function createWatcher({
    * every recorded one.
    */
   function recordItem(record) {
-    return serializedWrite(() => writeRecord(record))
+    return withItemMapLock(() => writeRecord(record))
   }
 
   async function writeRecord(record) {
@@ -344,7 +411,7 @@ export function createWatcher({
    * does when a session's record is dropped.
    */
   function recordAdopted(record) {
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const seen = new Set((await storage.get(KEYS.seen)) ?? [])
       if (!seen.has(record.permalink)) {
         seen.add(record.permalink)
@@ -360,14 +427,14 @@ export function createWatcher({
   /**
    * Replace one item record, one writer at a time, and only while the map still
    * holds a record for the permalink that still names the session the caller
-   * read. The record is re-read inside the queue, so a removal or a replacement
+   * read. The record is re-read inside the lock, so a removal or a replacement
    * that happened after the caller's read is never undone: the caller's field
    * changes are applied to the record read here. A record that is gone, or that
    * names another session, writes nothing and sends no change notice. Answers
    * whether the write happened.
    */
   function updateItem(permalink, sessionID, changes) {
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const items = await readItems()
       const current = items[permalink]
       if (!current || current.sessionID !== sessionID) return false
@@ -386,7 +453,7 @@ export function createWatcher({
    */
   function dropSessionRecord(sessionID) {
     if (typeof sessionID !== "string" || sessionID === "") return Promise.resolve(false)
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const items = await readItems()
       let removed = false
       for (const [permalink, record] of Object.entries(items)) {
@@ -417,7 +484,7 @@ export function createWatcher({
         .filter((entry) => entry && typeof entry.number === "number")
         .map((entry) => [entry.number, entry]),
     )
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const items = await readItems()
       let dirty = false
       for (const [permalink, record] of Object.entries(items)) {
@@ -480,7 +547,7 @@ export function createWatcher({
    */
   function forgetUnlisted({ listed, open }) {
     if (!open.complete) return Promise.resolve([])
-    return serializedWrite(async () => {
+    return withItemMapLock(async () => {
       const seen = new Set((await storage.get(KEYS.seen)) ?? [])
       const items = await readItems()
       // One identity set per list, built once for the whole scan.
@@ -1086,15 +1153,15 @@ export function createWatcher({
   }
 
   /** The issue a close names, or `none` while its record names none. */
-  const closeIssue = (close) =>
+  const closeIssueOf = (close) =>
     typeof close.record?.issueUrl === "string" && close.record.issueUrl !== "" ? close.record.issueUrl : "none"
 
   /** The one line a close writes when it starts, so a close in flight is visible. */
-  const logCloseStart = (close) => log(`close started: session ${close.sessionID} — issue ${closeIssue(close)}`)
+  const logCloseStart = (close) => log(`close started: session ${close.sessionID} — issue ${closeIssueOf(close)}`)
 
   /** The one line a close writes when it ends, with its outcome. */
   const logCloseEnd = (close, outcome) =>
-    log(`close ended: session ${close.sessionID} — issue ${closeIssue(close)} — ${outcome}`)
+    log(`close ended: session ${close.sessionID} — issue ${closeIssueOf(close)} — ${outcome}`)
 
   /** Tell the dialog a close did not run, so the user is not left waiting for it. */
   function notifyRefused(sessionID, reason) {
@@ -1450,6 +1517,127 @@ export function createWatcher({
   }
 
   /**
+   * Close one unattended intake issue through a short-lived session: find it
+   * among the last poller status's unattended entries, take its lock, clean its
+   * leftover sessions, create one session on the configured agent, record it as
+   * the issue's item with no first turn to wait for, and start the existing
+   * close flow on it. The close prompt, the reply binding and the delete stay as
+   * `done` has them, so the call answers once the close has started. Every
+   * refusal answers a reason and leaves no item record behind; a close the flow
+   * later refuses or fails keeps the session and its record, so the row becomes
+   * a normal item row the user can open or `d` again. The lock is released on
+   * every answer.
+   */
+  async function closeIssue(input = {}) {
+    const number = input?.issueNumber
+    if (!Number.isInteger(number)) return { refused: CLOSE_REFUSAL.changed }
+    const { config } = readConfig()
+    if (!usable(config)) return { refused: CLOSE_REFUSAL.unconfigured }
+    const poller = await readPoller()
+    const unattended = Array.isArray(poller.unattended) ? poller.unattended : []
+    const entry = unattended.find((row) => row?.number === number)
+    if (!entry) return { refused: CLOSE_REFUSAL.changed }
+    // The fields the record and the close prompt are built from: the close names
+    // the entry's `url` as the issue's URL, so an entry without one refuses too.
+    const permalink = textOr(entry.permalink, "")
+    const workspace = textOr(entry.workspace, "")
+    const channelID = textOr(entry.channel_id, "")
+    const threadTs = textOr(entry.thread_ts, "")
+    const issueUrl = textOr(entry.url, "")
+    if (permalink === "" || workspace === "" || channelID === "" || threadTs === "" || issueUrl === "") {
+      return { refused: CLOSE_REFUSAL.fields }
+    }
+    if (await itemNamesIssue(number, permalink)) return { refused: CLOSE_REFUSAL.recorded }
+    const key = issueHash(config.intake_repo, number)
+    const generation = issueLock.acquire(key)
+    if (generation === null) return { refused: CLOSE_REFUSAL.inFlight }
+    try {
+      const leftoverReason = await cleanLeftovers(key)
+      if (leftoverReason) return { refused: leftoverReason }
+      // Read the item map again: a call that finished while this one waited for
+      // the lock has recorded the issue, and it now has its session.
+      if (await itemNamesIssue(number, permalink)) return { refused: CLOSE_REFUSAL.recorded }
+      const title = neutralTitle({
+        channel: { label: textOr(entry.channel_name, textOr(entry.workspace, "")) },
+        ts: threadTs,
+        asker: textOr(entry.asker, ""),
+      })
+      let created
+      try {
+        created = await session.create({
+          title,
+          agent: config.session_agent,
+          location: { directory: config.session_directory },
+        })
+      } catch (error) {
+        log(`close session create failed for issue #${number}: ${messageOf(error)}`)
+        return { refused: CLOSE_REFUSAL.create }
+      }
+      // From the create's return the session is named by a leftover file of its
+      // own, as an adopt names its session, so a call that dies before its
+      // record write leaves a findable session behind.
+      let named
+      try {
+        named = issueLock.writeLeftover(key, created.id)
+      } catch (error) {
+        log(`close leftover write failed for issue #${number}: ${messageOf(error)}`)
+        named = false
+      }
+      if (!named) {
+        if (!(await removeSessionFor(created.id))) {
+          log(`a session made for issue #${number} could not be recorded or removed (${created.id})`)
+          return {
+            refused: `a session made for this issue could not be recorded or removed (${created.id}) — delete it in OpenCode`,
+          }
+        }
+        return { refused: CLOSE_REFUSAL.record }
+      }
+      const closedAt = new Date(now()).toISOString()
+      // A normal current-format record carrying the issue's URL: the close
+      // prompt names it, and the poller matches the record by number or
+      // permalink, so the issue leaves the unattended list while the close runs.
+      // No first turn is awaited, so no turn-end event completes this record;
+      // the poller's floor is the instant the session was made.
+      const record = {
+        permalink,
+        workspace,
+        channel: textOr(entry.channel_name, ""),
+        channelID,
+        ts: threadTs,
+        asker: textOr(entry.asker, ""),
+        flaggedAt: closedAt,
+        pollerFrom: closedAt,
+        adoptedAt: closedAt,
+        title,
+        sessionID: created.id,
+        issueNumber: number,
+        issueUrl,
+        firstTurnEndedAt: null,
+        firstTurnFailed: false,
+        permissionPending: false,
+        openedAt: null,
+        recordFormat: RECORD_FORMAT,
+      }
+      try {
+        await recordAdopted(record)
+      } catch (error) {
+        log(`close record write failed for issue #${number}: ${messageOf(error)}`)
+        if (await removeSessionFor(created.id)) issueLock.removeLeftover(key, created.id)
+        return { refused: CLOSE_REFUSAL.record }
+      }
+      // The existing close flow, unchanged: the session posts the close comment
+      // and closes the issue through sparta, and the plugin deletes the session
+      // and its record on the close turn's own proof. The call answers once the
+      // close has started, so the close prompt has been admitted by now.
+      await done({ sessionID: created.id })
+      issueLock.removeLeftover(key, created.id)
+      return {}
+    } finally {
+      issueLock.release(key, generation)
+    }
+  }
+
+  /**
    * Close one item for good: its own session closes its intake issue, and the
    * session is deleted only on the close turn's own proof. The call starts the
    * close and answers once it has started or refused it; the close itself runs
@@ -1603,5 +1791,5 @@ export function createWatcher({
     await storage.set(KEYS.suspended, {})
   }
 
-  return { poll, pollNow, status, items, getConfig, setConfig, markOpened, adopt, done, stop, observe, start, dropSessionRecord, applyIssueStates }
+  return { poll, pollNow, status, items, getConfig, setConfig, markOpened, adopt, closeIssue, done, stop, observe, start, dropSessionRecord, applyIssueStates }
 }

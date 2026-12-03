@@ -16,7 +16,7 @@ import { createConfigReader, DEFAULT_POLL_SECONDS } from "./src/config.js"
 import { createGhRunner } from "./src/gh.js"
 import { createPoller, DEFAULT_POLL_MINUTES } from "./src/poller.js"
 import { processOwner, registerInstance, ownerPollNow } from "./src/singleton.js"
-import { claimsDir, issueDir, reissueDir } from "./src/state.js"
+import { claimsDir, issueDir, mapDir, reissueDir } from "./src/state.js"
 import { createWatcher, SESSION_EVENT_TYPES } from "./src/watcher.js"
 
 /** The skill this package ships. */
@@ -100,6 +100,10 @@ export default {
       // reissue's: every server process on this storage shares it, so one
       // intake issue never gets two sessions from two processes.
       issueLock: createFence({ dir: issueDir() }),
+      // The item map's own lock, in a subdirectory of its own: every read-
+      // modify-write of the map takes it, so two processes acting on different
+      // issues never write their whole-map snapshots over each other's records.
+      itemMapLock: createFence({ dir: mapDir() }),
       now: () => Date.now(),
       fetch: (url, init) => fetch(url, init),
       readConfig: () => config.read(),
@@ -165,6 +169,15 @@ export default {
       // refusal is the contract's own error and reaches the board as a toast.
       adopt: async (input, context) => {
         const result = await watcher.adopt(input)
+        if (result.refused) return context.error("refused", result.refused, { reason: result.refused })
+        return result
+      },
+      // Close an unattended row's issue: the call creates the issue's
+      // short-lived session, records it and starts the close flow on it, so it
+      // waits for the close to start; a refusal is the contract's own error and
+      // reaches the board as a toast.
+      closeIssue: async (input, context) => {
+        const result = await watcher.closeIssue(input)
         if (result.refused) return context.error("refused", result.refused, { reason: result.refused })
         return result
       },

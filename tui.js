@@ -50,17 +50,11 @@ export const COMMAND_ID = "slack-director.page"
 export const SETTINGS_COMMAND_ID = "slack-director.settings"
 
 /**
- * What `enter` says when the plugin's server part does not know the `adopt`
- * RPC: the board is newer than the server part it reached, and a reload loads
- * both.
+ * What `enter` and `d` say when the plugin's server part does not know the
+ * `adopt` or `closeIssue` RPC: the board is newer than the server part it
+ * reached, and a reload loads both.
  */
 export const OLDER_SERVER_NOTICE = "the plugin's server part is older than its board — run opencode reload"
-
-/**
- * What `d` says on a row with no session behind it: there is no session to
- * close, and the issue is closed by hand on GitHub.
- */
-export const NO_SESSION_CLOSE_NOTICE = "this request has no session — close its issue on GitHub"
 
 /** A message for a toast or a log: an error's own text, whatever its shape. */
 const messageOf = (error) => {
@@ -82,6 +76,14 @@ function unknownMethod(error) {
   if (error?.code === "UNKNOWN_METHOD") return true
   return /unknown method|no such method|method not found|not a method/i.test(messageOf(error))
 }
+
+/**
+ * The message the close confirm shows, for a row with a session and for an
+ * unattended row alike: it names the item and says the delete cannot be
+ * restored.
+ */
+const closeConfirmMessage = (title) =>
+  `Close the intake issue of “${title}” and delete its session? The session and its child sessions are deleted, any turn in them stops, and this cannot be restored.`
 
 /**
  * The TUI host's own renderer, or undefined outside a TUI. The host serves
@@ -476,6 +478,11 @@ async function setup(context, spawnProcess, rendererOverride) {
     // Sessions whose close the watcher refused by event; `closeItem` reads it
     // so a refusal that beats the RPC answer is not overwritten.
     const refusedSessions = new Set()
+    // How many refusals the watcher has reported by event. An unattended close
+    // cannot name the session it just made — the call creates it, so its id is
+    // unknown here — so it treats any refusal that arrived while its call ran as
+    // its own: the event already showed the reason, and "closing" would hide it.
+    let refusalsSeen = 0
 
     /**
      * Close one item for good, on the user's `d` or a click on the Done hint:
@@ -496,7 +503,7 @@ async function setup(context, spawnProcess, rendererOverride) {
       try {
         confirmed = await context.ui.dialog.confirm({
           title: PAGE_TITLE,
-          message: `Close the intake issue of “${captured.title}” and delete its session? The session and its child sessions are deleted, any turn in them stops, and this cannot be restored.`,
+          message: closeConfirmMessage(captured.title),
           label: { confirm: "Close and delete", cancel: "Cancel" },
         })
       } catch (error) {
@@ -525,6 +532,53 @@ async function setup(context, spawnProcess, rendererOverride) {
       }
       // The row leaves only when the item's record does: the close's own
       // completion refreshes the list, and never reopens the overview.
+    }
+
+    /**
+     * Close one unattended row's issue through a short-lived session, on the
+     * user's `d` or a click on the Done hint: the confirm is the one a row with
+     * a session shows, and only a yes calls `closeIssue`. The plugin creates the
+     * issue's session, records it and starts the close flow on it, so the
+     * session closes the issue and is deleted on the close turn's own proof. The
+     * overview closes behind the confirm and comes back on the user's answer,
+     * before the call is sent: a cancel, a refusal, an older server part or a
+     * failed request only adds a notice, so the row stays there to act on again.
+     */
+    async function closeUnattendedItem(item) {
+      if (!item) return
+      const captured = { issueNumber: item.issueNumber, title: item.title }
+      closeDialog()
+      let confirmed
+      try {
+        confirmed = await context.ui.dialog.confirm({
+          title: PAGE_TITLE,
+          message: closeConfirmMessage(captured.title),
+          label: { confirm: "Close and delete", cancel: "Cancel" },
+        })
+      } catch (error) {
+        toast(`${PAGE_TITLE}: ${messageOf(error)}`, "error")
+        restoreOverview()
+        return
+      }
+      if (confirmed !== true) {
+        restoreOverview()
+        return
+      }
+      // The overview comes back on the user's yes, before the call and without
+      // waiting for it: the close settles on its own time, and a refusal or a
+      // failure only adds a notice, so a stale answer never reopens a view the
+      // user has since left.
+      restoreOverview()
+      const refusalsBefore = refusalsSeen
+      try {
+        await rpc().closeIssue({ issueNumber: captured.issueNumber })
+        // A refusal that arrived before the answer already told the user why;
+        // "closing" would overwrite it.
+        if (refusalsSeen === refusalsBefore) toast(`${PAGE_TITLE}: closing “${captured.title}”`)
+      } catch (error) {
+        const reason = unknownMethod(error) ? OLDER_SERVER_NOTICE : messageOf(error)
+        toast(`${PAGE_TITLE}: ${reason}`, "error")
+      }
     }
 
     /**
@@ -605,10 +659,10 @@ async function setup(context, spawnProcess, rendererOverride) {
     }
     const closeSelectedItem = () => {
       const item = current()
-      // An unattended row has no session to close: the user closes its issue on
-      // GitHub, and nothing here removes the row.
+      // An unattended row has no session yet: `d` closes its issue through the
+      // short-lived session that `closeIssue` creates and the close flow deletes.
       if (item && !hasSession(item)) {
-        toast(`${PAGE_TITLE}: ${NO_SESSION_CLOSE_NOTICE}`)
+        void closeUnattendedItem(item)
         return
       }
       void closeItem(item)
@@ -744,6 +798,7 @@ async function setup(context, spawnProcess, rendererOverride) {
     // left waiting for a close that never ran: the reason says what to do next.
     const unsubscribeRefused = context.client.rpc(SlackDirectorRpc).events.on("closeRefused", (notice) => {
       if (notice?.sessionID) refusedSessions.add(notice.sessionID)
+      refusalsSeen += 1
       toast(`${PAGE_TITLE}: ${notice?.reason ?? "the close was refused"}`, "error")
     })
     void refresh()

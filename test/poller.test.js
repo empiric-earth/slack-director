@@ -1980,8 +1980,12 @@ test("(c) a failing cycle and an aborted cycle release the lock, so the next tic
     },
     cycleLock: g.fence(),
   })
+  aborted.setItems({ [REPRO_LINK]: recordFor(59, REPRO_LINK, { ts: ROOT_TS }) })
+  aborted.setWatermarks({ 59: { ts: ROOT_TS, firstReadAt: new Date(NOW).toISOString() } })
   try {
     await aborted.poller.run()
+    assert.equal(controller.signal.aborted, true, "the unload aborted the cycle while it held the lock")
+    assert.equal(aborted.prompts.length, 0, "the aborted cycle sent no wake")
     assert.ok(
       g.names().some((name) => name.includes(".release.")),
       "the aborted cycle released the lock too",

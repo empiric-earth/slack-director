@@ -4643,3 +4643,38 @@ test("two processes closing different issues both keep their item record", async
     h.clean()
   }
 })
+
+test("map writers waiting on a holder in another process share one backed-off retry and finish once it releases", async () => {
+  const h = harness()
+  try {
+    const holder = h.newFence({ dir: h.mapDir })
+    const held = holder.acquire("item-map")
+    assert.notEqual(held, null, "another process holds the map lock")
+
+    let acquisitions = 0
+    const own = h.newFence({ dir: h.mapDir })
+    const counting = {
+      ...own,
+      acquire: (key) => {
+        acquisitions += 1
+        return own.acquire(key)
+      },
+    }
+    const watcher = h.newWatcher(undefined, undefined, counting)
+
+    const records = {}
+    for (let n = 1; n <= 10; n++) records[`https://nexar.slack.com/archives/C0IT/p${n}`] = { permalink: `https://nexar.slack.com/archives/C0IT/p${n}`, sessionID: `ses_${n}` }
+    h.setItems(records)
+
+    const drops = Array.from({ length: 10 }, (_, index) => watcher.dropSessionRecord(`ses_${index + 1}`))
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    assert.ok(acquisitions <= 12, `ten waiting writers asked the fence ${acquisitions} times in 250 ms`)
+    assert.equal(Object.keys(h.items()).length, 10, "no writer wrote while the other process held the lock")
+
+    holder.release("item-map", held)
+    assert.deepEqual(await Promise.all(drops), Array(10).fill(true), "every writer finishes once the holder releases")
+    assert.deepEqual(h.items(), {}, "every record was dropped")
+  } finally {
+    h.clean()
+  }
+})

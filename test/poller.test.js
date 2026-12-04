@@ -129,6 +129,7 @@ function harness({
   owner,
   signal,
   onSessionGet,
+  onPrompt,
   cycleLock,
 } = {}) {
   const storage = memoryStorage()
@@ -167,7 +168,10 @@ function harness({
       if (onSessionGet) await onSessionGet()
       return { id: "ses_1", time: structuredClone(sessionTime) }
     },
-    async prompt(input) { prompts.push(input) },
+    async prompt(input) {
+      prompts.push(input)
+      if (onPrompt) await onPrompt(input)
+    },
     async create() { throw new Error("the poller creates no session") },
     async remove() { throw new Error("the poller removes no session") },
   }
@@ -1514,6 +1518,67 @@ test("a cycle the unload aborts prompts nothing and writes no watermark", async 
   assert.equal(h.prompts.length, 0, "an aborted cycle sends no prompt")
   assert.equal(h.watermarks()["11"].ts, tsOf(600), "and writes no watermark")
   assert.equal(h.status().lastCycle, undefined, "and records no cycle")
+})
+
+test("an unload right after the host admitted a wake keeps its progress, so the successor wakes nothing", async () => {
+  const link = "https://nexar.slack.com/archives/C0PLATFORM/p1795194443137219"
+  const controller = new AbortController()
+  const h = harness({
+    signal: controller.signal,
+    issues: [
+      openIssue(11, {
+        permalink: link,
+        workspace: "slack_nexar",
+        channel_id: "C0PLATFORM",
+        channel_name: "platform-help",
+        thread_ts: "1795194443.137219",
+      }),
+    ],
+    reads: () => answer([{ ts: tsOf(30) }]),
+    // The host admits the prompt, and the unload aborts the instance before the
+    // call returns to the cycle.
+    onPrompt: () => controller.abort(),
+  })
+  h.setItems({ [link]: recordFor(11, link) })
+  h.setWatermarks({ 11: { ts: tsOf(600), firstReadAt: new Date(NOW).toISOString() } })
+  await h.run()
+  assert.equal(h.prompts.length, 1, "the admitted wake was sent once")
+  assert.equal(h.watermarks()["11"].ts, tsOf(30), "the admitted wake moved the stored watermark forward")
+  assert.equal(h.status().lastCycle, undefined, "the aborted cycle still records no cycle")
+
+  const successor = h.newPoller({ owner: "B", signal: null })
+  h.clock.ms += 60_000
+  await successor.run()
+  assert.equal(h.prompts.length, 1, "the successor sends no second wake for a message already woken for")
+  assert.equal(h.watermarks()["11"].ts, tsOf(30), "and the stored watermark stays where the wake left it")
+})
+
+test("an unload after an admitted wake never moves a watermark the successor already advanced", async () => {
+  const link = "https://nexar.slack.com/archives/C0PLATFORM/p1795194443137219"
+  const controller = new AbortController()
+  const newer = tsOf(5)
+  let h
+  h = harness({
+    signal: controller.signal,
+    issues: [
+      openIssue(11, {
+        permalink: link,
+        workspace: "slack_nexar",
+        channel_id: "C0PLATFORM",
+        channel_name: "platform-help",
+        thread_ts: "1795194443.137219",
+      }),
+    ],
+    reads: () => answer([{ ts: tsOf(30) }]),
+    onPrompt: () => {
+      h.setWatermarks({ 11: { ts: newer, firstReadAt: new Date(NOW).toISOString() } })
+      controller.abort()
+    },
+  })
+  h.setItems({ [link]: recordFor(11, link) })
+  h.setWatermarks({ 11: { ts: tsOf(600), firstReadAt: new Date(NOW).toISOString() } })
+  await h.run()
+  assert.equal(h.watermarks()["11"].ts, newer, "the aborted cycle keeps the larger stored value")
 })
 
 test("an unload during the session lookup stops the wake before its prompt", async () => {

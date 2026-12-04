@@ -4520,6 +4520,55 @@ test("a closeIssue whose record write fails after the session create removes tha
   }
 })
 
+test("a closeIssue whose session create throws is refused with the retry reason, writes nothing, releases the lock and succeeds on retry", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    const other = adoptedRecord(h, {
+      permalink: "https://nexar.slack.com/archives/C0IT/p1795194400888000",
+      sessionID: "ses_other",
+      issueNumber: 99,
+    })
+    h.setItems({ [other.permalink]: other })
+    const before = structuredClone(h.items())
+    h.session.onCreate = async () => {
+      throw new Error("create refused")
+    }
+    const refused = await h.watcher.closeIssue({ issueNumber: 36 })
+    assert.equal(refused.refused, CLOSE_REFUSAL.create, "the refusal says to press d to try again")
+    assert.equal(refused.sessionID, undefined, "it does not answer a session id")
+    assert.deepEqual(h.items(), before, "the item records are unchanged")
+    assert.equal(h.created.length, 0, "no session was made")
+    assert.deepEqual(h.removed, [], "no session was removed")
+    assert.equal(h.prompts.length, 0, "no close prompt was sent")
+    assert.deepEqual(h.leftovers(), [], "no leftover file names a session")
+    assert.ok(
+      h.logs.some((line) => line.includes("#36") && line.includes("create refused")),
+      "the log names the issue and the cause",
+    )
+    assert.deepEqual(
+      h.lockFiles().sort(),
+      [`${adoptKey()}.lock.0`, `${adoptKey()}.release.0`],
+      "the lock is released on the answer",
+    )
+    seedQuiet(h)
+    const answer = await h.watcher.closeIssue({ issueNumber: 36 })
+    assert.equal(answer.refused, undefined, "a retry is not refused")
+    assert.equal(h.created.length, 1, "exactly one session create succeeded")
+    assert.equal(h.prompts.length, 1, "one close prompt was sent")
+    assert.equal(
+      h.prompts[0].text,
+      closePrompt(ADOPTED_ISSUE, h.config.intake_repo),
+      "the close prompt for that issueUrl",
+    )
+    assert.equal(h.items()[unattendedRow().permalink].sessionID, "ses_1", "the issue's record names the retry's session")
+    assert.equal(Object.keys(h.items()).length, 2, "the other record stays and the issue gains one")
+    assert.deepEqual(h.items()[other.permalink], other, "the other record is untouched")
+  } finally {
+    h.clean()
+  }
+})
+
 test("closeIssue refuses an issue that is not in the poller's last unattended list", async () => {
   const h = harness()
   try {

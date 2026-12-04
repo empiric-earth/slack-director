@@ -72,3 +72,15 @@ export const MAP_DIR = "map"
 export function mapDir(env = process.env) {
   return join(claimsDir(env), MAP_DIR)
 }
+
+/** The subdirectory the thread poller's cycle lock lives in. */
+export const POLLER_DIR = "poller"
+
+/**
+ * The poller directory, beside the claims it belongs to. The thread poller runs
+ * one cycle at a time across every server process that shares this storage, so
+ * its cycle lock lives here, under the same holder fence the issue locks use.
+ */
+export function pollerDir(env = process.env) {
+  return join(claimsDir(env), POLLER_DIR)
+}

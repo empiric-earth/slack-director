@@ -261,7 +261,13 @@ stays.
   request and changes its request state. The poller writes nothing to GitHub or
   Slack, makes no model call, and keeps only Slack `ts` values — never message
   text. The newest-seen `ts` per issue stays in the plugin's local storage, never
-  on the issue.
+  on the issue. A wake moves that `ts` forward to the newest message the cycle
+  read, and no cycle moves it backwards: a thread read always carries the
+  thread's root message, so a read that finds nothing newer than what is stored
+  leaves the stored `ts` where it was instead of moving it back to the root.
+  One cycle runs at a time across every OpenCode server process that shares the
+  plugin's storage: a cycle holds a lock from its watermark read to its writes,
+  and a tick that finds a live holder reads nothing and wakes nothing.
 - An open, in-scope issue whose session was deleted or archived is **unattended**:
   the poller still reads it — so a new message is noticed — but the poller never
   wakes it, and a session is created for it only when you press `enter` or `d` on

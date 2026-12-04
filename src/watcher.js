@@ -161,8 +161,13 @@ const emptyToday = () => ({ flagged: 0, nextStepsPosted: 0, skipped: 0 })
  */
 const ITEM_MAP_KEY = "item-map"
 
-/** How long a map writer waits before it asks for the free map lock again. */
+/**
+ * How long a map writer waits before it first asks for the map lock again. The
+ * wait doubles at each miss, up to the cap, so a holder that stays away costs a
+ * few reads a second.
+ */
 const MAP_LOCK_RETRY_MS = 5
+const MAP_LOCK_RETRY_MAX_MS = 250
 
 /**
  * One writer at a time for the writes that are not the item map. Plugin storage
@@ -296,18 +301,34 @@ export function createWatcher({
     }
   }
 
+  // The map writers of this watcher wait in one line, so one of them at a time
+  // asks the fence for the lock; the rest wait for their turn and read nothing.
+  let mapWriters = Promise.resolve()
+
   /**
    * Run one read-modify-write of the item map while no other writer, in this
    * process or another, holds the map lock. The lock passes on only when its
    * holder releases it or its process is gone, so two processes acting on
    * different issues serialize: neither writes its whole-map snapshot over the
-   * other's record. A caller that finds the lock held waits and asks again; a
-   * map transaction is short, so the wait ends when the holder releases.
+   * other's record. Writers in this process take turns; the one whose turn it is
+   * asks the fence again after a wait that doubles up to a cap, until the
+   * holder releases. A map transaction is short, so the wait ends when it does.
    */
-  async function withItemMapLock(work) {
+  function withItemMapLock(work) {
+    const run = mapWriters.then(() => runWithMapLock(work))
+    mapWriters = run.then(
+      () => {},
+      () => {},
+    )
+    return run
+  }
+
+  async function runWithMapLock(work) {
     let generation = itemMapLock.acquire(ITEM_MAP_KEY)
+    let wait = MAP_LOCK_RETRY_MS
     while (generation === null) {
-      await new Promise((resolve) => setTimeout(resolve, MAP_LOCK_RETRY_MS))
+      await new Promise((resolve) => setTimeout(resolve, wait))
+      wait = Math.min(wait * 2, MAP_LOCK_RETRY_MAX_MS)
       generation = itemMapLock.acquire(ITEM_MAP_KEY)
     }
     try {

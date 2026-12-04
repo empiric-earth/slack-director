@@ -264,7 +264,9 @@ stays.
   on the issue. A wake moves that `ts` forward to the newest message the cycle
   read, and no cycle moves it backwards: a thread read always carries the
   thread's root message, so a read that finds nothing newer than what is stored
-  leaves the stored `ts` where it was instead of moving it back to the root.
+  leaves the stored `ts` where it was instead of moving it back to the root. A
+  wake's `ts` is stored as soon as the host has admitted the prompt, so an
+  unload right after it never lets the next instance wake for the same message.
   One cycle runs at a time across every OpenCode server process that shares the
   plugin's storage: a cycle holds a lock from its watermark read to its writes,
   and a tick that finds a live holder reads nothing and wakes nothing.

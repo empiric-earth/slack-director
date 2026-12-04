@@ -222,7 +222,8 @@ export function createPoller({
 }) {
   // The instance's own stop. The plugin's unload aborts it, so a cycle still
   // reading when the timers move to another instance makes no more prompt and
-  // writes no watermark: the successor's newer progress is never overwritten.
+  // writes no cycle-end watermark: the successor's newer progress is never
+  // overwritten. A wake the host already admitted keeps its own progress.
   const cancelled = () => signal?.aborted === true
 
   async function writeStatus(status) {
@@ -252,6 +253,16 @@ export function createPoller({
   async function readWatermarks() {
     const stored = await storage.get(KEYS.watermarks)
     return stored && typeof stored === "object" ? stored : {}
+  }
+
+  /**
+   * Store the progress of a wake the host admitted, at once and apart from the
+   * cycle-end write, which an unload may skip. The map is read again and the
+   * larger value kept, so the write never moves a stored watermark backwards.
+   */
+  async function keepWakeProgress(key, ts, firstReadAt) {
+    const current = await readWatermarks()
+    await storage.set(KEYS.watermarks, { ...current, [key]: { ts: laterTs(current[key]?.ts, ts), firstReadAt } })
   }
 
   /** Whether an item session may be prompted: it is not running and waits on no permission. */
@@ -518,6 +529,7 @@ export function createPoller({
           } catch (error) {
             log(`poller: the wake for issue #${issue.number} failed — ${messageOf(error)}`)
           }
+          if (moved !== undefined) await keepWakeProgress(key, moved, firstReadAt)
         }
         // A session that is running or waits on a permission keeps its
         // watermark, so the next cycle retries.

@@ -3821,6 +3821,49 @@ test("a second adopt of one issue while the first is in flight is refused and cr
   }
 })
 
+test("an adopt whose session create throws is refused with the retry reason, writes nothing, releases the lock and succeeds on retry", async () => {
+  const h = harness()
+  try {
+    h.setPoller(pollerStatus())
+    const other = adoptedRecord(h, {
+      permalink: "https://nexar.slack.com/archives/C0IT/p1795194400888000",
+      sessionID: "ses_other",
+      issueNumber: 99,
+    })
+    h.setItems({ [other.permalink]: other })
+    const before = structuredClone(h.items())
+    h.session.onCreate = async () => {
+      throw new Error("create refused")
+    }
+    const refused = await h.watcher.adopt({ issueNumber: 36 })
+    assert.equal(refused.refused, ADOPT_REFUSAL.create, "the refusal says to press enter to try again")
+    assert.equal(refused.sessionID, undefined, "it does not answer a session id")
+    assert.deepEqual(h.items(), before, "the item records are unchanged")
+    assert.equal(h.created.length, 0, "no session was made")
+    assert.deepEqual(h.removed, [], "no session was removed")
+    assert.equal(h.prompts.length, 0, "no first prompt was sent")
+    assert.deepEqual(h.leftovers(), [], "no leftover file names a session")
+    assert.ok(
+      h.logs.some((line) => line.includes("#36") && line.includes("create refused")),
+      "the log names the issue and the cause",
+    )
+    assert.deepEqual(
+      h.lockFiles().sort(),
+      [`${adoptKey()}.lock.0`, `${adoptKey()}.release.0`],
+      "the lock is released on the answer",
+    )
+    h.session.onCreate = null
+    const answer = await h.watcher.adopt({ issueNumber: 36 })
+    assert.equal(answer.sessionID, "ses_1", "a retry then succeeds with its own session")
+    assert.equal(h.created.length, 1, "exactly one session create succeeded")
+    assert.equal(h.prompts.length, 1, "prompted once")
+    assert.equal(Object.keys(h.items()).length, 2, "the other record stays and the issue gains one")
+    assert.deepEqual(h.items()[other.permalink], other, "the other record is untouched")
+  } finally {
+    h.clean()
+  }
+})
+
 test("an adopted session's first turn sets the record's issue fields and leaves the first-turn state", async () => {
   const h = harness()
   try {

@@ -347,6 +347,17 @@ export function createFence({
   }
 
   /**
+   * The identity the highest generation of `key` carries, or undefined when the
+   * lock is unheld. Read-only: a caller that was refused the lock names the
+   * holder it found, and the log then shows which process to look for.
+   */
+  function holder(key) {
+    const listed = generations(key)
+    if (listed.length === 0) return undefined
+    return holderOf(key, listed.at(-1))
+  }
+
+  /**
    * Take the lock for `key`. Answers the generation this call holds, or null
    * when another call holds it. The caller releases with that generation.
    */
@@ -407,5 +418,5 @@ export function createFence({
     fs.rmSync(leftoverPath(key, sessionID), { force: true })
   }
 
-  return { acquire, release, writeLeftover, leftovers, removeLeftover, dir }
+  return { acquire, release, writeLeftover, leftovers, removeLeftover, holder, dir }
 }

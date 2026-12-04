@@ -16,7 +16,7 @@ import { createConfigReader, DEFAULT_POLL_SECONDS } from "./src/config.js"
 import { createGhRunner } from "./src/gh.js"
 import { createPoller, DEFAULT_POLL_MINUTES } from "./src/poller.js"
 import { processOwner, registerInstance, ownerPollNow } from "./src/singleton.js"
-import { claimsDir, issueDir, mapDir, reissueDir } from "./src/state.js"
+import { claimsDir, issueDir, mapDir, pollerDir, reissueDir } from "./src/state.js"
 import { createWatcher, SESSION_EVENT_TYPES } from "./src/watcher.js"
 
 /** The skill this package ships. */
@@ -130,6 +130,10 @@ export default {
       resolveCredential: (name) => resolveCredential(ctx, name),
       mcpServers: () => mcpServers(ctx),
       session: ctx.session,
+      // The poller's cycle lock, in a claim subdirectory of its own: every
+      // server process on this storage shares it, so no two poller cycles
+      // overlap and no cycle writes a watermark over another's newer one.
+      cycleLock: createFence({ dir: pollerDir() }),
       log,
       onChange: () => emitUpdated(),
       // The request state the poller reads reaches the item records through the

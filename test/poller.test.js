@@ -4,9 +4,13 @@
 // `node --test`.
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { mkdtempSync, readdirSync, rmSync, utimesSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fieldProblem, DEFAULT_POLL_MINUTES, FIELD_NAMES } from "../src/config.js"
 import { createGhRunner, issueListArgs, ISSUE_LIST_LIMIT } from "../src/gh.js"
-import { blockFields, createPoller, tsBefore, tsOfIso, yamlBlockOf } from "../src/poller.js"
+import { blockFields, createPoller, CYCLE_KEY, tsBefore, tsOfIso, yamlBlockOf } from "../src/poller.js"
+import { createFence } from "../src/claims.js"
 import { newActivityPrompt } from "../src/first-prompt.js"
 import { cursorOf, newestTs, READ_CHANNEL_TOOL, READ_THREAD_TOOL, SLACK_MCP_URL, timestampsOf } from "../src/slack-mcp.js"
 import { pageRows } from "../src/page.js"
@@ -92,6 +96,28 @@ const emptyConversationReport = (header) => ({
   pagination_info: "There are no more messages in this conversation.",
 })
 
+/**
+ * A poller cycle lock that grants one holder at a time in memory. It stands in
+ * for the holder fence in tests that do not exercise cross-process contention;
+ * the lock tests build a real `createFence` over a shared claim directory.
+ */
+function memoryFence() {
+  let held = false
+  return {
+    acquire() {
+      if (held) return null
+      held = true
+      return 0
+    },
+    release() {
+      held = false
+    },
+    holder() {
+      return held ? { namespace: "ns:test", pid: process.pid, start: "1" } : undefined
+    },
+  }
+}
+
 function harness({
   issues = [],
   reads = () => answer([]),
@@ -103,6 +129,7 @@ function harness({
   owner,
   signal,
   onSessionGet,
+  cycleLock,
 } = {}) {
   const storage = memoryStorage()
   const clock = { ms: NOW }
@@ -111,6 +138,7 @@ function harness({
   const mcpCalls = []
   const ghCalls = []
   const stateCalls = []
+  const lock = cycleLock ?? memoryFence()
   const cfg = {
     flag_emoji: "oc",
     intake_repo: "empiric-earth/almeida-slack-intake",
@@ -143,27 +171,30 @@ function harness({
     async create() { throw new Error("the poller creates no session") },
     async remove() { throw new Error("the poller removes no session") },
   }
-  const poller = createPoller({
-    storage,
-    now: () => clock.ms,
-    fetch,
-    ...(owner === undefined ? {} : { owner }),
-    ...(signal === undefined ? {} : { signal }),
-    runGh: async (args) => {
-      ghCalls.push(args)
-      if (typeof gh === "function") return gh(args)
-      return { ok: true, code: 0, stdout: JSON.stringify(issues), stderr: "" }
-    },
-    readConfig: () => ({ config: cfg }),
-    resolveCredential: async () => token,
-    mcpServers: async () => servers,
-    session,
-    log: (message) => logs.push(message),
-    applyIssueStates: async (input) => {
-      stateCalls.push(input)
-      return true
-    },
-  })
+  const makePoller = ({ owner: pollerOwner = owner, cycleLock: pollerLock = lock, signal: pollerSignal = signal } = {}) =>
+    createPoller({
+      storage,
+      now: () => clock.ms,
+      fetch,
+      ...(pollerOwner === undefined ? {} : { owner: pollerOwner }),
+      ...(pollerSignal === undefined || pollerSignal === null ? {} : { signal: pollerSignal }),
+      cycleLock: pollerLock,
+      runGh: async (args) => {
+        ghCalls.push(args)
+        if (typeof gh === "function") return gh(args)
+        return { ok: true, code: 0, stdout: JSON.stringify(issues), stderr: "" }
+      },
+      readConfig: () => ({ config: cfg }),
+      resolveCredential: async () => token,
+      mcpServers: async () => servers,
+      session,
+      log: (message) => logs.push(message),
+      applyIssueStates: async (input) => {
+        stateCalls.push(input)
+        return true
+      },
+    })
+  const poller = makePoller()
   return {
     storage,
     clock,
@@ -174,6 +205,8 @@ function harness({
     ghCalls,
     stateCalls,
     poller,
+    newPoller: makePoller,
+    cycleLock: lock,
     run: () => poller.run(),
     reads: (name) => mcpCalls.filter((call) => call.name === name),
     items: () => storage.map.get(KEYS.items) ?? {},
@@ -254,7 +287,7 @@ test("a newer message in the thread wakes the item session once, with its source
   assert.equal(h.watermarks()["11"].ts, tsOf(30), "the watermark moves to the newest ts read")
 })
 
-test("a read with no newer message sends no wake and moves the watermark", async () => {
+test("a read with no message newer than the stored watermark sends no wake and leaves the watermark", async () => {
   const link = "https://nexar.slack.com/archives/C0PLATFORM/p1795194443137219"
   const h = harness({
     issues: [
@@ -266,13 +299,51 @@ test("a read with no newer message sends no wake and moves the watermark", async
         thread_ts: "1795194443.137219",
       }),
     ],
+    // The read carries the thread's root message, older than the stored
+    // watermark, and nothing newer.
     reads: () => answer([{ ts: tsOf(900) }]),
   })
   h.setItems({ [link]: recordFor(11, link) })
   h.setWatermarks({ 11: { ts: tsOf(600), firstReadAt: new Date(NOW).toISOString() } })
   await h.run()
   assert.equal(h.prompts.length, 0, "nothing newer, no wake")
-  assert.equal(h.watermarks()["11"].ts, tsOf(900), "the watermark follows the read's newest ts")
+  assert.equal(h.watermarks()["11"].ts, tsOf(600), "and no write moves the stored watermark back")
+})
+
+// A thread read always carries the thread's root message. The stored watermark
+// is the newest message the poller has seen, so a quiet read that finds nothing
+// newer than it must leave the stored value where it is.
+const ROOT_TS = "1795709063.012019"
+const SEEN_TS = "1795800941.927949"
+const REPRO_LINK = "https://nexar.slack.com/archives/C0PLATFORM/p1795709063012019"
+
+test("the quiet-read repro: a stored watermark never moves back to the root, so the wake does not repeat", async () => {
+  // Cycle 1's read from the stored watermark finds no reply, so it returns only
+  // the root, older than the stored watermark. Cycle 2's read returns the root
+  // and the reply already seen.
+  let cycles = 0
+  const h = harness({
+    issues: [
+      openIssue(59, {
+        permalink: REPRO_LINK,
+        workspace: "slack_nexar",
+        channel_id: "C0PLATFORM",
+        channel_name: "platform-help",
+        thread_ts: ROOT_TS,
+      }),
+    ],
+    reads: () => (++cycles === 1 ? answer([{ ts: ROOT_TS }]) : answer([{ ts: ROOT_TS }, { ts: SEEN_TS }])),
+  })
+  h.setItems({ [REPRO_LINK]: recordFor(59, REPRO_LINK, { ts: ROOT_TS }) })
+  h.setWatermarks({ 59: { ts: SEEN_TS, firstReadAt: new Date(NOW).toISOString() } })
+
+  await h.run()
+  assert.equal(h.prompts.length, 0, "the quiet read wakes nothing")
+  assert.equal(h.watermarks()["59"].ts, SEEN_TS, "and the stored watermark stays where it was")
+
+  await h.run()
+  assert.equal(h.prompts.length, 0, "the next cycle finds no message newer than the stored watermark")
+  assert.equal(h.watermarks()["59"].ts, SEEN_TS, "so the stored watermark still stays, and no wake repeats")
 })
 
 test("a running session is not prompted and keeps its watermark", async () => {
@@ -1003,6 +1074,7 @@ test("a rate-limited read is reported and the watermark stays", async () => {
     storage,
     now: () => NOW,
     fetch,
+    cycleLock: memoryFence(),
     runGh: async () => ({
       ok: true,
       code: 0,
@@ -1500,6 +1572,7 @@ test("a read the unload aborts mid-flight ends the cycle with the last status an
     fetch,
     owner: "this process",
     signal: controller.signal,
+    cycleLock: memoryFence(),
     runGh: async () => ({
       ok: true,
       code: 0,
@@ -1649,4 +1722,359 @@ test("a cycle the unload aborted hands no request state over, like its watermark
   const result = await h.run()
   assert.deepEqual(h.stateCalls, [], "an aborted cycle writes no item state")
   assert.equal(result.status.lastCycle, null, "and reports no cycle")
+})
+
+// --- The watermark never moves backwards ------------------------------------
+
+const NEW_TS = "1795801000.000001"
+
+test("a wake moves the stored watermark forward to the newest ts the cycle read", async () => {
+  const link = "https://nexar.slack.com/archives/C0PLATFORM/p1795194443137219"
+  const h = harness({
+    issues: [
+      openIssue(11, {
+        permalink: link,
+        workspace: "slack_nexar",
+        channel_id: "C0PLATFORM",
+        channel_name: "platform-help",
+        thread_ts: "1795194443.137219",
+      }),
+    ],
+    reads: () => answer([{ ts: tsOf(30) }]),
+  })
+  h.setItems({ [link]: recordFor(11, link) })
+  h.setWatermarks({ 11: { ts: tsOf(600), firstReadAt: new Date(NOW).toISOString() } })
+  await h.run()
+  assert.equal(h.prompts.length, 1, "one wake")
+  assert.equal(h.watermarks()["11"].ts, tsOf(30), "the stored watermark is the newest ts the cycle read")
+  assert.ok(Number(h.watermarks()["11"].ts) > Number(tsOf(600)), "and it moved forward, never back")
+})
+
+test("no cycle writes a stored watermark older than the value it read, in every branch", async () => {
+  const link = "https://nexar.slack.com/archives/C0PLATFORM/p1795194443137219"
+  const issue = () =>
+    openIssue(11, {
+      permalink: link,
+      workspace: "slack_nexar",
+      channel_id: "C0PLATFORM",
+      channel_name: "platform-help",
+      thread_ts: "1795194443.137219",
+    })
+  const stored = tsOf(600)
+
+  // The no-wake branch: the read's newest is older than the stored watermark.
+  const quiet = harness({ issues: [issue()], reads: () => answer([{ ts: tsOf(900) }]) })
+  quiet.setItems({ [link]: recordFor(11, link) })
+  quiet.setWatermarks({ 11: { ts: stored, firstReadAt: new Date(NOW).toISOString() } })
+  await quiet.run()
+  assert.equal(quiet.watermarks()["11"].ts, stored, "the no-wake branch keeps the larger stored value")
+
+  // The wake branch: the read's newest is newer, so the watermark follows it.
+  const wake = harness({ issues: [issue()], reads: () => answer([{ ts: tsOf(30) }]) })
+  wake.setItems({ [link]: recordFor(11, link) })
+  wake.setWatermarks({ 11: { ts: stored, firstReadAt: new Date(NOW).toISOString() } })
+  await wake.run()
+  assert.ok(Number(wake.watermarks()["11"].ts) > Number(stored), "the wake branch never stores an older value")
+
+  // The baseline branch: no stored value, so the read's newest is the start.
+  const baseline = harness({ issues: [issue()], reads: () => answer([{ ts: tsOf(30) }]) })
+  baseline.setItems({ [link]: recordFor(11, link) })
+  await baseline.run()
+  assert.equal(baseline.watermarks()["11"].ts, tsOf(30), "the baseline starts at the read's newest")
+})
+
+test("a cycle with no message newer than the stored watermark sends no wake", async () => {
+  const link = "https://nexar.slack.com/archives/C0PLATFORM/p1795194443137219"
+  const h = harness({
+    issues: [
+      openIssue(11, {
+        permalink: link,
+        workspace: "slack_nexar",
+        channel_id: "C0PLATFORM",
+        channel_name: "platform-help",
+        thread_ts: "1795194443.137219",
+      }),
+    ],
+    reads: () => answer([{ ts: tsOf(900) }]),
+  })
+  h.setItems({ [link]: recordFor(11, link) })
+  h.setWatermarks({ 11: { ts: tsOf(600), firstReadAt: new Date(NOW).toISOString() } })
+  await h.run()
+  assert.equal(h.prompts.length, 0, "nothing newer than the stored watermark, so no wake")
+})
+
+test("a root-only read older than the stored watermark leaves it unchanged, for an item and an unattended issue", async () => {
+  const link = "https://nexar.slack.com/archives/C0PLATFORM/p1795194443137219"
+  const issue = () =>
+    openIssue(11, {
+      permalink: link,
+      workspace: "slack_nexar",
+      channel_id: "C0PLATFORM",
+      channel_name: "platform-help",
+      thread_ts: "1795194443.137219",
+    })
+  const stored = tsOf(600)
+
+  const item = harness({ issues: [issue()], reads: () => answer([{ ts: tsOf(900) }]) })
+  item.setItems({ [link]: recordFor(11, link) })
+  item.setWatermarks({ 11: { ts: stored, firstReadAt: new Date(NOW).toISOString() } })
+  await item.run()
+  assert.equal(item.prompts.length, 0, "the item is not woken for the root")
+  assert.equal(item.watermarks()["11"].ts, stored, "and its stored watermark is unchanged")
+
+  const unattended = harness({ issues: [issue()], reads: () => answer([{ ts: tsOf(900) }]) })
+  unattended.setWatermarks({ 11: { ts: stored, firstReadAt: new Date(NOW).toISOString() } })
+  await unattended.run()
+  assert.equal(unattended.prompts.length, 0, "no wake and no session for an unattended issue")
+  assert.equal(unattended.watermarks()["11"].ts, stored, "and its stored watermark is unchanged too")
+})
+
+// --- The poller cycle lock --------------------------------------------------
+
+/** One claim directory and a fence factory over it, as server processes share. */
+function fenceFixture() {
+  const dir = mkdtempSync(join(tmpdir(), "slack-director-poller-fence-"))
+  let pid = 1000
+  return {
+    dir,
+    fence: ({ identity, gone, pid: fixed } = {}) => {
+      const mine = fixed ?? (pid += 1)
+      return createFence({
+        dir,
+        identity: identity ?? (() => ({ namespace: "ns:test", pid: mine, start: "1" })),
+        gone: gone ?? (() => false),
+      })
+    },
+    names: () => readdirSync(dir).sort(),
+    locks: () => readdirSync(dir).filter((name) => /\.lock\.\d+$/.test(name)).sort(),
+    age: () => {
+      const old = new Date(Date.now() - 24 * 60 * 60 * 1000)
+      for (const name of readdirSync(dir)) utimesSync(join(dir, name), old, old)
+    },
+    clean: () => rmSync(dir, { recursive: true, force: true }),
+  }
+}
+
+/** The one open, in-scope issue the cycle-lock tests read. */
+const lockIssue = (number) =>
+  openIssue(number, {
+    permalink: REPRO_LINK,
+    workspace: "slack_nexar",
+    channel_id: "C0PLATFORM",
+    channel_name: "platform-help",
+    thread_ts: ROOT_TS,
+  })
+
+test("(a) two pollers on one storage: the second tick runs no cycle while the first holds the lock", async () => {
+  const f = fenceFixture()
+  const issue = lockIssue(59)
+  const readAnswers = [
+    [ROOT_TS, SEEN_TS],
+    [ROOT_TS, SEEN_TS, NEW_TS],
+  ]
+  let readIndex = 0
+  let heldResolve
+  const held = new Promise((resolve) => (heldResolve = resolve))
+  let releaseResolve
+  const release = new Promise((resolve) => (releaseResolve = resolve))
+  let firstLookup = true
+  const h = harness({
+    issues: [issue],
+    reads: () =>
+      answer(readAnswers[Math.min(readIndex++, readAnswers.length - 1)].map((ts) => ({ ts }))),
+    onSessionGet: async () => {
+      if (firstLookup) {
+        firstLookup = false
+        heldResolve()
+        await release
+      }
+    },
+  })
+  h.setItems({ [REPRO_LINK]: recordFor(59, REPRO_LINK, { ts: ROOT_TS }) })
+  h.setWatermarks({
+    59: { ts: ROOT_TS, firstReadAt: new Date(NOW).toISOString() },
+    60: { ts: "1795700000.000000", firstReadAt: new Date(NOW).toISOString() },
+  })
+  const a = h.newPoller({ owner: "A", cycleLock: f.fence() })
+  const b = h.newPoller({ owner: "B", cycleLock: f.fence() })
+  try {
+    const aRun = a.run()
+    await held
+    // The clock moves past the 30-second lease and past one hour while A pauses.
+    h.clock.ms += 60 * 60 * 1000
+    await b.run()
+    assert.equal(h.ghCalls.length, 1, "B's tick made no gh read while A holds the lock")
+    assert.equal(h.prompts.length, 0, "and sent no wake")
+    assert.ok(
+      h.logs.some((line) => /cycle lock is held by process \d+/.test(line)),
+      "and it logged the holder's process id",
+    )
+
+    releaseResolve()
+    await aRun
+    assert.equal(h.prompts.length, 1, "A wakes once")
+    assert.equal(h.watermarks()["59"].ts, SEEN_TS, "A stores the newest ts it read, not the root")
+
+    h.clock.ms += 60 * 1000
+    await b.run()
+    assert.equal(h.prompts.length, 2, "B's next tick reads from the stored watermark and wakes once for the new reply")
+    assert.equal(h.watermarks()["59"].ts, NEW_TS, "and stores that newest value, so no value ever moves back")
+    assert.equal(h.watermarks()["60"].ts, "1795700000.000000", "a value stored for a second issue is kept")
+  } finally {
+    f.clean()
+  }
+})
+
+test("(b) two pollers' simultaneous ticks send exactly one wake and one cycle writes", async () => {
+  const f = fenceFixture()
+  const h = harness({ issues: [lockIssue(59)], reads: () => answer([{ ts: SEEN_TS }]) })
+  h.setItems({ [REPRO_LINK]: recordFor(59, REPRO_LINK, { ts: ROOT_TS }) })
+  h.setWatermarks({ 59: { ts: ROOT_TS, firstReadAt: new Date(NOW).toISOString() } })
+  const a = h.newPoller({ owner: "A", cycleLock: f.fence() })
+  const b = h.newPoller({ owner: "B", cycleLock: f.fence() })
+  try {
+    await Promise.all([a.run(), b.run()])
+    assert.equal(h.prompts.length, 1, "exactly one wake")
+    assert.equal(h.reads(READ_THREAD_TOOL).length, 1, "exactly one cycle read the thread")
+  } finally {
+    f.clean()
+  }
+})
+
+test("(c) a failing cycle and an aborted cycle release the lock, so the next tick runs", async () => {
+  const f = fenceFixture()
+  const issue = lockIssue(59)
+
+  let calls = 0
+  const failing = harness({
+    issues: [issue],
+    reads: () => answer([{ ts: SEEN_TS }]),
+    gh: () => {
+      calls += 1
+      if (calls === 1) throw new Error("gh transport failed")
+      return { ok: true, code: 0, stdout: JSON.stringify([issue]), stderr: "" }
+    },
+    cycleLock: f.fence(),
+  })
+  try {
+    await assert.rejects(failing.poller.run())
+    assert.equal(failing.ghCalls.length, 1, "the failed cycle reached the gh read")
+    assert.ok(
+      f.names().some((name) => name.includes(".release.")),
+      "the failed cycle released the lock on its way out",
+    )
+    await failing.poller.run()
+    assert.equal(failing.ghCalls.length, 2, "the next tick runs its cycle")
+  } finally {
+    f.clean()
+  }
+
+  const g = fenceFixture()
+  const controller = new AbortController()
+  const aborted = harness({
+    issues: [issue],
+    reads: () => answer([{ ts: SEEN_TS }]),
+    signal: controller.signal,
+    onSessionGet: async () => {
+      controller.abort()
+    },
+    cycleLock: g.fence(),
+  })
+  try {
+    await aborted.poller.run()
+    assert.ok(
+      g.names().some((name) => name.includes(".release.")),
+      "the aborted cycle released the lock too",
+    )
+    const next = aborted.newPoller({ owner: "B", cycleLock: g.fence(), signal: null })
+    aborted.clock.ms += 60_000
+    await next.run()
+    assert.equal(aborted.ghCalls.length, 2, "the next tick in either poller runs")
+  } finally {
+    g.clean()
+  }
+})
+
+test("the cycle lock is taken over from a gone holder and never from a live one, at any age", async () => {
+  const f = fenceFixture()
+  const issue = lockIssue(59)
+  const dead = f.fence({ identity: () => ({ namespace: "ns:test", pid: 7, start: "1" }) })
+  assert.equal(dead.acquire(CYCLE_KEY), 0, "a dead holder left the lock in place")
+  const gone = (entry) => entry.pid === 7
+  let heldResolve
+  const held = new Promise((resolve) => (heldResolve = resolve))
+  let releaseResolve
+  const release = new Promise((resolve) => (releaseResolve = resolve))
+  let firstLookup = true
+  const h = harness({
+    issues: [issue],
+    reads: () => answer([{ ts: SEEN_TS }]),
+    onSessionGet: async () => {
+      if (firstLookup) {
+        firstLookup = false
+        heldResolve()
+        await release
+      }
+    },
+  })
+  h.setItems({ [REPRO_LINK]: recordFor(59, REPRO_LINK, { ts: ROOT_TS }) })
+  h.setWatermarks({ 59: { ts: ROOT_TS, firstReadAt: new Date(NOW).toISOString() } })
+  const a = h.newPoller({ owner: "A", cycleLock: f.fence({ gone }) })
+  const b = h.newPoller({ owner: "B", cycleLock: f.fence({ gone }) })
+  try {
+    const aRun = a.run()
+    await held
+    assert.equal(h.ghCalls.length, 1, "A took the dead holder's lock and ran its cycle")
+    // Past the lease and an hour: the lease alone would let B run, but the lock,
+    // held by a live holder, does not.
+    h.clock.ms += 60 * 60 * 1000
+    f.age()
+    await b.run()
+    assert.equal(h.ghCalls.length, 1, "B runs no cycle while A, alive, holds the lock, however old its file")
+    releaseResolve()
+    await aRun
+  } finally {
+    f.clean()
+  }
+})
+
+test("the cycle lock's delayed acquirer across release and reuse withdraws, and no two cycles run", async () => {
+  const f = fenceFixture()
+  const issue = lockIssue(59)
+  const dead = f.fence({ identity: () => ({ namespace: "ns:test", pid: 7, start: "1" }) })
+  assert.equal(dead.acquire(CYCLE_KEY), 0, "a dead holder left the lock in place")
+  const later = f.fence({ gone: (entry) => entry.pid === 7 })
+  const reuse = f.fence()
+  let reused = null
+  // The delayed poller's own look at the lock runs the two later holders: one
+  // takes over from the dead holder and releases, the next takes the lock and
+  // stays alive. The delayed poller then creates its own generation.
+  const delayed = f.fence({
+    gone: (entry) =>
+      entry.pid === 7
+        ? (() => {
+            assert.equal(later.acquire(CYCLE_KEY), 1, "the first later caller takes the dead holder's lock")
+            later.release(CYCLE_KEY, 1)
+            reused = reuse.acquire(CYCLE_KEY)
+            return true
+          })()
+        : false,
+  })
+  const h = harness({
+    issues: [issue],
+    reads: () => answer([{ ts: SEEN_TS }]),
+    owner: "A",
+    cycleLock: delayed,
+  })
+  h.setItems({ [REPRO_LINK]: recordFor(59, REPRO_LINK, { ts: ROOT_TS }) })
+  h.setWatermarks({ 59: { ts: ROOT_TS, firstReadAt: new Date(NOW).toISOString() } })
+  try {
+    await h.run()
+    assert.equal(reused, 2, "the third caller holds generation 2 and stays alive")
+    assert.equal(h.ghCalls.length, 0, "a higher generation exists, so the delayed acquirer runs no cycle")
+    assert.equal(h.reads(READ_THREAD_TOOL).length, 0, "and makes no Slack read")
+    assert.deepEqual(f.locks(), [`${CYCLE_KEY}.lock.2`], "exactly one generation file is left: the live holder's")
+  } finally {
+    f.clean()
+  }
 })

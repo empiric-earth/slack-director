@@ -21,7 +21,21 @@ import { inWorkHours } from "./work-hours.js"
 
 export { DEFAULT_POLL_MINUTES }
 
+/**
+ * The poller cycle lock's key. One lock under the holder fence guards every
+ * cycle, so two cycles never overlap in one process or across the server
+ * processes that share the claim directory.
+ */
+export const CYCLE_KEY = "cycle"
+
 const messageOf = (error) => (error instanceof Error ? error.message : String(error))
+
+/** The later (larger) of two Slack `ts` strings; either may be undefined. */
+function laterTs(a, b) {
+  if (a === undefined) return b
+  if (b === undefined) return a
+  return Number(a) >= Number(b) ? a : b
+}
 
 /** The poller status before its first cycle. */
 export function defaultPollerStatus() {
@@ -204,6 +218,7 @@ export function createPoller({
   owner = randomUUID(),
   leaseMs = LEASE_MS,
   signal,
+  cycleLock,
 }) {
   // The instance's own stop. The plugin's unload aborts it, so a cycle still
   // reading when the timers move to another instance makes no more prompt and
@@ -499,7 +514,7 @@ export function createPoller({
               sessionID: record.sessionID,
               text: newActivityPrompt({ issueUrl: issue.url, source, watermark }),
             })
-            moved = newest ?? watermark
+            moved = laterTs(watermark, newest ?? watermark)
           } catch (error) {
             log(`poller: the wake for issue #${issue.number} failed — ${messageOf(error)}`)
           }
@@ -507,7 +522,12 @@ export function createPoller({
         // A session that is running or waits on a permission keeps its
         // watermark, so the next cycle retries.
       } else {
-        moved = newest ?? watermark
+        // No message newer than the watermark: keep the larger of the effective
+        // watermark and the read's newest. A thread read always carries the
+        // thread's root message, so a quiet read's newest can be older than what
+        // is stored; without this the watermark moves back to the root and the
+        // next cycle wakes on a reply it has already seen.
+        moved = laterTs(watermark, newest)
       }
       if (moved !== undefined && moved !== storedTs) {
         nextWatermarks[key] = { ts: moved, firstReadAt }
@@ -554,26 +574,47 @@ export function createPoller({
     if (error) return { pollMinutes: minutes, status: previous }
     // Outside the work window nothing is read at all, like the flag scan.
     if (!inHours(config.work_hours, now())) return { pollMinutes: minutes, status: previous }
-    // The lease guards a second server process: a foreign, unexpired lease
-    // spares this one the cycle, and this instance's own trip never blocks it.
-    const lease = await storage.get(KEYS.lease)
-    if (lease && lease.owner !== owner && typeof lease.expires === "number" && lease.expires > now()) {
+    // One cycle at a time across every server process that shares the claim
+    // directory. The lock is held from the watermark read, through every session
+    // lookup and wake, to the watermark and status writes, and released on every
+    // exit path, an aborted cycle included. A tick that finds a live holder in
+    // this process or another runs nothing and writes nothing, and the next tick
+    // tries again; a holder whose process is gone never resumes, so its lock is
+    // taken over.
+    const generation = cycleLock.acquire(CYCLE_KEY)
+    if (generation === null) {
+      const holder = typeof cycleLock.holder === "function" ? cycleLock.holder(CYCLE_KEY) : undefined
+      log(
+        `poller: the cycle lock is held by ${
+          Number.isInteger(holder?.pid) ? `process ${holder.pid}` : "another process"
+        } — this tick runs no cycle`,
+      )
       return { pollMinutes: minutes, status: previous }
     }
-    await storage.set(KEYS.lease, { owner, expires: now() + leaseMs })
-    let status
     try {
-      status = await cycle(config, new Date(now()).toISOString(), previous)
-    } catch (error) {
-      // A read the unload aborted is not a failure: the cycle ends with the last
-      // cycle in place, and the successor carries on.
-      if (!cancelled()) throw error
-      return { pollMinutes: minutes, status: previous }
+      // The lease guards a second server process: a foreign, unexpired lease
+      // spares this one the cycle, and this instance's own trip never blocks it.
+      const lease = await storage.get(KEYS.lease)
+      if (lease && lease.owner !== owner && typeof lease.expires === "number" && lease.expires > now()) {
+        return { pollMinutes: minutes, status: previous }
+      }
+      await storage.set(KEYS.lease, { owner, expires: now() + leaseMs })
+      let status
+      try {
+        status = await cycle(config, new Date(now()).toISOString(), previous)
+      } catch (error) {
+        // A read the unload aborted is not a failure: the cycle ends with the last
+        // cycle in place, and the successor carries on.
+        if (!cancelled()) throw error
+        return { pollMinutes: minutes, status: previous }
+      }
+      // An aborted cycle leaves the last cycle in place, not a half-finished one.
+      if (status === undefined) return { pollMinutes: minutes, status: previous }
+      await writeStatus(status)
+      return { pollMinutes: minutes, status }
+    } finally {
+      cycleLock.release(CYCLE_KEY, generation)
     }
-    // An aborted cycle leaves the last cycle in place, not a half-finished one.
-    if (status === undefined) return { pollMinutes: minutes, status: previous }
-    await writeStatus(status)
-    return { pollMinutes: minutes, status }
   }
 
   return { run, status: readStatus }
